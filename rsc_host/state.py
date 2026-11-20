@@ -176,3 +176,42 @@ class StateStore:
             if self._dir
             else [],
         }
+
+#: StateStore key of the start counter (``startup_count.json``).
+STARTUP_COUNT_KEY = "startup_count"
+
+
+def bump_startup_count(store: StateStore) -> int | None:
+    """Raise the start counter by one and return it, or None without a store.
+
+    ``time.perf_counter`` starts again with every process and the Pi has no
+    battery-backed clock, so this number is what orders log lines from
+    different runs and tells a console the daemon restarted. A write that fails
+    still returns the raised number, so this run's logs stay distinguishable
+    from the last run's; the next start may then reuse it, which is logged.
+    """
+    if not store.available:
+        return None
+    previous = store.read(STARTUP_COUNT_KEY).get("startup_count", 0)
+    count = (previous if isinstance(previous, int) and previous >= 0 else 0) + 1
+    try:
+        store.write(STARTUP_COUNT_KEY, {"startup_count": count})
+    except OSError as exc:
+        log.warning("could not save startup_count %d: %s", count, exc)
+    return count
+
+
+def free_mb(directory: str | os.PathLike[str] | None) -> int | None:
+    """Whole MB free to this user on the disk holding ``directory``."""
+    if directory is None:
+        return None
+    try:
+        st = os.statvfs(directory)
+    except OSError:
+        return None
+    return int(st.f_bavail * st.f_frsize // (1024 * 1024))
+
+
+#: C10: below this much free space, new questions are refused and the research
+#: log stops. Files, chats and the study log share one SD card.
+FREE_FLOOR_MB = 200

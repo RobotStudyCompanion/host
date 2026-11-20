@@ -608,9 +608,10 @@ async def setup(
     servo_cfg = servo_settings or ServoSettings()
     ring_cfg = ring_settings or RingSettings()
     serial_cfg = serial_settings or SerialSettings()
-    # Durable user settings. Constructed here rather than passed down from
-    # __main__ so the fake backend gets one too — a laptop dev session should
-    # exercise the same persistence path the robot uses.
+    # Durable user settings. __main__ passes the daemon's one store (chat,
+    # settings and research mode share it); a test rig without one gets its
+    # own, so the fake backend exercises the same persistence path the robot
+    # uses.
     store = state if state is not None else StateStore()
 
     if pinout is None:

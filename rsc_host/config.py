@@ -73,6 +73,11 @@ Ring
     RSC_HOST_RING_BRIGHTNESS    0.0-1.0 (default: 0.3)
     RSC_HOST_RING_WHITE_MODE    extract | off (default: extract)
 
+Chat (step 3)
+    RSC_HOST_OLLAMA_URL         Ollama's address (default: http://127.0.0.1:11434)
+    RSC_HOST_CHAT_MODEL         The one chat model (default: qwen3:1.7b). Must
+                                already be pulled; the daemon never downloads it
+
 CYD serial
     RSC_HOST_SERIAL_DEVICE      (default: /dev/serial0)
     RSC_HOST_SERIAL_BAUD        (default: 115200)
@@ -371,6 +376,23 @@ class SerialSettings:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ChatSettings:
+    """The robot's own model, reached through Ollama's HTTP API."""
+
+    ollama_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen3:1.7b"
+
+    @classmethod
+    def from_env(cls) -> "ChatSettings":
+        url = _env_str("RSC_HOST_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            raise ValueError(
+                f"RSC_HOST_OLLAMA_URL must start with http:// or https://, got {url!r}"
+            )
+        return cls(ollama_url=url, model=_env_str("RSC_HOST_CHAT_MODEL", "qwen3:1.7b"))
+
+
 # -----------------------------------------------------------------------------
 # Top-level config
 # -----------------------------------------------------------------------------
@@ -393,6 +415,7 @@ class Config:
     servo: ServoSettings = field(default_factory=ServoSettings)
     ring: RingSettings = field(default_factory=RingSettings)
     serial: SerialSettings = field(default_factory=SerialSettings)
+    chat: ChatSettings = field(default_factory=ChatSettings)
 
     @property
     def tls_enabled(self) -> bool:
@@ -465,5 +488,6 @@ def load_from_env() -> Config:
         servo=ServoSettings.from_env(),
         ring=RingSettings.from_env(),
         serial=SerialSettings.from_env(),
+        chat=ChatSettings.from_env(),
     )
     return config

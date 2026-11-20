@@ -314,10 +314,10 @@ else
     if [[ -n "$WANT_MODEL" ]]; then
         OLLAMA_MODEL="$WANT_MODEL"
         log "Model overridden on the command line: ${OLLAMA_MODEL}"
-    elif [[ "$RAM_MB" -ge 7000 ]]; then
-        OLLAMA_MODEL="llama3.2:1b"
     elif [[ "$RAM_MB" -ge 3500 ]]; then
-        OLLAMA_MODEL="qwen3:0.6b"
+        # The chat model (step 3, C2). rsc-host asks for RSC_HOST_CHAT_MODEL,
+        # default qwen3:1.7b, with thinking off and never unloaded.
+        OLLAMA_MODEL="qwen3:1.7b"
     elif [[ "$RAM_MB" -ge 1800 ]]; then
         OLLAMA_MODEL="qwen3:0.6b"
         warn "${RAM_MB} MB RAM is marginal. Expect swapping when the daemon and model run together."
@@ -350,9 +350,10 @@ else
 Environment="OLLAMA_MAX_LOADED_MODELS=1"
 Environment="OLLAMA_NUM_PARALLEL=1"
 Environment="OLLAMA_FLASH_ATTENTION=1"
-# Keep the model resident between turns. Reloading from SD costs 30-60 seconds,
-# which is unbearable mid-conversation.
-Environment="OLLAMA_KEEP_ALIVE=30m"
+# Keep the model resident for as long as the robot runs (C2). Reloading from SD
+# costs 30-60 seconds, which is unbearable mid-conversation. rsc-host also sends
+# keep_alive -1 with every request and warms the model up when it starts.
+Environment="OLLAMA_KEEP_ALIVE=-1"
 # Bind to loopback. Nothing off-box should reach the inference endpoint.
 Environment="OLLAMA_HOST=127.0.0.1:11434"
 # Yield to the daemon under contention: the robot must stay responsive even
@@ -384,6 +385,25 @@ EOF
         else
             log "Pulling ${OLLAMA_MODEL} — first pull takes several minutes over SD…"
             ollama pull "$OLLAMA_MODEL" || bad "Pull of ${OLLAMA_MODEL} failed."
+        fi
+    fi
+
+    # ---- Tell rsc-host which model it is (Kevin, 18 Nov) --------------------
+    # rsc-host asks for RSC_HOST_CHAT_MODEL (default qwen3:1.7b) and never pulls
+    # a model itself, so a robot given another one (less RAM, or --model) would
+    # answer every question with model_missing. A drop-in of its own, beside
+    # install-systemd.sh's token.conf, keeps the two in step; it applies the
+    # next time the daemon starts.
+    if [[ -n "$OLLAMA_MODEL" ]]; then
+        MODEL_DROPIN_DIR="/etc/systemd/system/rsc-host@${USER}.service.d"
+        if [[ "$DRY_RUN" == true ]]; then
+            echo "  [dry-run] would write ${MODEL_DROPIN_DIR}/model.conf: RSC_HOST_CHAT_MODEL=${OLLAMA_MODEL}"
+        else
+            sudo mkdir -p "$MODEL_DROPIN_DIR"
+            printf '[Service]\nEnvironment=RSC_HOST_CHAT_MODEL=%s\n' "$OLLAMA_MODEL" \
+                | sudo tee "${MODEL_DROPIN_DIR}/model.conf" >/dev/null
+            sudo systemctl daemon-reload
+            ok "rsc-host will ask for ${OLLAMA_MODEL} (${MODEL_DROPIN_DIR}/model.conf)"
         fi
     fi
 fi

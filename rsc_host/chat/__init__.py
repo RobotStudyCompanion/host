@@ -1,0 +1,89 @@
+"""Chat on the robot (step 3), and what it needs around it.
+
+:func:`start_services` builds and starts, in order: settings, research mode,
+the robot's state and chat, and registers their verbs. ``__main__`` calls it
+after the peripherals and stops the result *first* on shutdown, before the
+server and the peripherals, so a running answer is cut and ends with reason
+``restart`` well inside the unit's ``TimeoutStopSec`` (REVIEW-2 X13).
+
+The verbs are registered before anything can fail, so a robot whose chat
+couldn't start still answers ``chat.status`` with ``available: false`` and the
+reason, and refuses the other chat verbs with ``PERIPHERAL_UNAVAILABLE``.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+from rsc_host.chat.llm import LlmClient
+from rsc_host.chat.service import ChatService, register_chat_verbs
+from rsc_host.config import ChatSettings
+from rsc_host.dispatch import Dispatcher
+from rsc_host.events import EventBus
+from rsc_host.research import Research, register_research_verbs
+from rsc_host.robot_state import RobotState
+from rsc_host.settings import Settings, register_settings_verbs
+from rsc_host.state import StateStore
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ChatServices:
+    settings: Settings
+    research: Research
+    robot: RobotState
+    chat: ChatService
+
+    async def stop(self) -> None:
+        """Chat first (cuts Ollama, ends the turn), then the button watcher,
+        then the log, so the turn's last lines are written."""
+        for what, coro in (
+            ("chat", self.chat.stop()),
+            ("robot state", self.robot.stop()),
+            ("research log", self.research.stop()),
+        ):
+            try:
+                await coro
+            except Exception:
+                log.exception("failed to stop %s", what)
+
+
+async def start_services(
+    dispatcher: Dispatcher,
+    bus: EventBus,
+    store: StateStore,
+    *,
+    chat_settings: ChatSettings,
+    startup_count: int | None,
+) -> ChatServices:
+    settings = Settings(store, bus)
+    research = Research(store, bus, startup_count)
+    robot = RobotState(bus, research)
+    unavailable = None
+    if not store.available or startup_count is None:
+        unavailable = f"no writable state folder ({store.reason})"
+    chat = ChatService(
+        bus=bus,
+        directory=store.directory,
+        unavailable_reason=unavailable,
+        startup_count=startup_count,
+        robot=robot,
+        settings=settings,
+        research=research,
+        llm=LlmClient(chat_settings.ollama_url, chat_settings.model),
+    )
+    research.header_info = chat.header_info
+
+    register_settings_verbs(dispatcher, settings)
+    register_research_verbs(
+        dispatcher, research,
+        is_busy=lambda: robot.busy,
+        on_participant_change=chat.clear_active,
+    )
+    register_chat_verbs(dispatcher, chat)
+
+    await research.start()
+    await robot.start()
+    await chat.start()
+    return ChatServices(settings=settings, research=research, robot=robot, chat=chat)
