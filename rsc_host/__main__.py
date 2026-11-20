@@ -152,6 +152,9 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
         )
     except Exception:
         log.exception("chat could not start; the rest of the daemon runs without it")
+    else:
+        # robot.stop_all (registered by setup) stops a running answer too.
+        peripherals.stop_answer = services.stop_answer
 
     server = Server(
         dispatcher=default_dispatcher,

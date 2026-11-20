@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 
 from rsc_host.chat.llm import LlmClient
-from rsc_host.chat.service import ChatService, register_chat_verbs
+from rsc_host.chat.service import SOURCE_CONSOLE, ChatService, register_chat_verbs
 from rsc_host.config import ChatSettings
 from rsc_host.dispatch import Dispatcher
 from rsc_host.events import EventBus
@@ -34,6 +34,11 @@ class ChatServices:
     research: Research
     robot: RobotState
     chat: ChatService
+
+    async def stop_answer(self) -> bool:
+        """``robot.stop_all``'s part: stop a running answer as ``chat.stop`` does.
+        True if one was running."""
+        return await self.chat.stop_turn("stopped_by_user", stopped_by=SOURCE_CONSOLE)
 
     async def stop(self) -> None:
         """Chat first (cuts Ollama, ends the turn), then the button watcher,

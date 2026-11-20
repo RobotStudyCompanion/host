@@ -95,10 +95,18 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             assert "chat.send" in status["verbs"] and "research.set" in status["verbs"]
             assert (await client.cmd("chat.status"))["result"]["startup_count"] == 1
 
-            # A power-off that goes ahead stops the answer, reason restart.
+            # robot.stop_all stops the answer too: _run wires stop_answer.
             fake.mode = "stall"
-            first = (await client.cmd("chat.send", text="One?"))["result"]
+            zeroth = (await client.cmd("chat.send", text="Zero?"))["result"]
             await client.until(lambda: len(fake.chat_requests()) >= 1)
+            ack = await client.cmd("robot.stop_all")
+            assert ack["result"] == {"stopped": ["chat"]}
+            await client.until(lambda: client.done(zeroth["turn_id"]))
+            assert client.done(zeroth["turn_id"])[0]["reason"] == "stopped_by_user"
+
+            # A power-off that goes ahead stops the answer, reason restart.
+            first = (await client.cmd("chat.send", text="One?"))["result"]
+            await client.until(lambda: len(fake.chat_requests()) >= 2)
             ack = await client.cmd("system.poweroff", confirm=True, delay_s=0)
             assert ack["result"]["scheduled"] is True
             await client.until(lambda: client.done(first["turn_id"]))
@@ -108,7 +116,7 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             # Shutdown while Ollama sends nothing: _run returns within 2 s.
             fake.closed.clear()
             second = (await client.cmd("chat.send", text="Two?"))["result"]
-            await client.until(lambda: len(fake.chat_requests()) >= 2)
+            await client.until(lambda: len(fake.chat_requests()) >= 3)
             t0 = time.monotonic()
             stop.set()
             await asyncio.wait_for(daemon, 2.0)

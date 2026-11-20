@@ -192,8 +192,8 @@ Tracked per flipper and per servo:
 |---|---|
 | `flipper.<id>` with non-zero speed | This connection now owns that flipper, taking it over from any earlier owner |
 | `servo.hold` | This connection now owns the hold on that servo, and also that servo's flipper if another connection owned it, because the hold has replaced its pulses |
-| `flipper.<id>` with speed 0, `flipper.<id>.stop`, `flipper.stop_all` | Clears ownership of the flipper and any hold on that servo, whichever connection sends it |
-| `servo.hold.stop` | Clears ownership of that hold, or of every hold when `id` is omitted, whichever connection sends it |
+| `flipper.<id>` with speed 0, `flipper.<id>.stop`, `flipper.stop_all`, `robot.stop_all` | Clears ownership of the flipper and any hold on that servo, whichever connection sends it |
+| `servo.hold.stop`, `robot.stop_all` | Clears ownership of that hold, or of every hold when `id` is omitted (`robot.stop_all` releases every hold), whichever connection sends it |
 
 A later speed command on a held servo ends the hold, so the hold's owner stops
 answering for it.
@@ -245,7 +245,7 @@ when a later release improves it.
 | `ring.mode` | `{"mode", "params"?}` | `{"mode", "params"}` |
 | `ring.off` |, | `{"mode": "off"}` |
 | `ring.modes` |, | `{"modes": [...]}` |
-| `ring.status` |, | Availability, socket, pixel count, brightness |
+| `ring.status` |, | Availability, socket, pixel count, brightness, `current_mode`, `current_params` |
 
 Modes: `off`, `solid`, `pulse`, `spin`, `sweep`.
 
@@ -259,6 +259,11 @@ Giving only some of `r`, `g`, `b` uses the default colour, but whichever are
 given must still be valid. See [param validation](#param-validation).
 
 Returns `PERIPHERAL_UNAVAILABLE` when the root helper is not running.
+
+`ring.status` reports the running mode as `current_mode` and its params, as
+they were given to `ring.mode`, as `current_params` (`{"r": 255, "g": 200,
+"b": 0}`), so a console that connects later can show the colour too.
+`current_params` is `{}` when the ring is off.
 
 ### Arcade button LED
 
@@ -404,6 +409,36 @@ set, and persisted if asked, while mute stays as it is: a client saving its
 settings uses this so it doesn't unmute the speaker. While muted the output
 stays silent and the new volume applies on unmute. The result and the
 `audio.volume` event are as before; `muted` says which way it went.
+
+### Stop all
+
+| Verb | Args | Result |
+|---|---|---|
+| `robot.stop_all` |, | `{"stopped": [...]}` |
+
+Stops everything that moves, lights, plays, records or answers, each part
+through its usual stop path, so each publishes its usual event:
+
+| Name in `stopped` | What stops | Same as | Event |
+|---|---|---|---|
+| `flippers` | Every flipper, ramps included | `flipper.stop_all` | `flipper.<id>.state` |
+| `holds` | Every servo hold | `servo.hold.stop` without `id` | none (holds publish no event) |
+| `chat` | A running answer | `chat.stop` | `chat.done` with `outcome: "stopped"`, reason `stopped_by_user` |
+| `playback` | Sound playing (`audio.play_url`, `/audio/out`) | `audio.stop_play` | `audio.play.done` or `audio.stream.done` |
+| `capture` | A microphone recording | `audio.capture.stop` | `audio.capture.stopped` |
+| `ring` | The light ring | `ring.mode` with mode `off` | `ring.mode` `{"mode": "off", "params": {}}` |
+| `button_led` | The button light | `button_led` with mode `off` | `button_led.state` |
+
+`stopped` lists only the parts that were running, in the order above
+(`["flippers", "ring", "chat"]` is never sent; `["flippers", "chat", "ring"]`
+is). With nothing running it is `[]`. Motion ownership is cleared as for the
+stop verbs ([Disconnecting stops motion](#disconnecting-stops-motion)).
+
+It never fails: a part that can't be stopped (the ring helper gone, say) is
+logged on the robot, left out of `stopped`, and the other parts still stop.
+Volume, mute, mic mute, the face and the screen are not touched. The answer is
+cut as `chat.stop` cuts it, so `chat.done` may arrive just after the result.
+On a robot whose chat didn't start, there is no answer to stop.
 
 ### System
 
@@ -602,7 +637,7 @@ changed) come between, as described in [chat events](#chat-events).
 | `outcome` | `reason` | When |
 |---|---|---|
 | `done` | none | Ollama finished. `truncated: true` if the 200-token cap ended it |
-| `stopped` | `stopped_by_user` | `chat.stop` |
+| `stopped` | `stopped_by_user` | `chat.stop` or `robot.stop_all` |
 | `stopped` | `deleted` | `chat.delete` or `chat.delete_all` removed its chat |
 | `stopped` | `restart` | The daemon is stopping, or `system.poweroff` / `system.reboot` was accepted |
 | `failed` | `llm_unavailable` | Ollama couldn't be reached within 5 s, or closed the connection before answering |

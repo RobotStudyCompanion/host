@@ -172,6 +172,11 @@ class Ring:
     def current_mode(self) -> str | None:
         return self._current_mode
 
+    @property
+    def current_params(self) -> dict[str, Any]:
+        """The running mode's params as given, ``{}`` when off. A copy."""
+        return dict(self._current_params)
+
     async def set_mode(self, mode: str, params: dict[str, Any] | None = None) -> None:
         """Switch to ``mode``.
 
@@ -236,6 +241,7 @@ class Ring:
             except PeripheralUnavailableError:
                 pass  # nothing lit, nothing to clear
             self._current_mode = None
+            self._current_params = {}
 
     async def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():

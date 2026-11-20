@@ -82,6 +82,12 @@ class Flipper:
     def current_speed(self) -> float:
         return self._current_speed
 
+    @property
+    def moving(self) -> bool:
+        """Turning, or about to: a ramp from rest is still at 0 when it starts."""
+        ramping = self._ramp_task is not None and not self._ramp_task.done()
+        return self._current_speed != 0 or ramping
+
     async def set_speed(self, target: float, ramp_ms: int = 0) -> float:
         """Set the flipper to ``target`` speed (−1.0..+1.0), optionally ramped.
 
