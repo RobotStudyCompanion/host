@@ -37,6 +37,11 @@ class PeripheralUnavailableError(RscError):
     """
 
 
+class BadFileError(RscError):
+    """``chat.send`` named a file that doesn't exist, was already sent, or
+    was named twice (step 4). The whole send is refused: ``BAD_FILE``."""
+
+
 class CalibrationError(RscError, ValueError):
     """A calibration value was rejected. Subclasses ValueError so existing
     ``except ValueError`` sites keep working."""

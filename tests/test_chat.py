@@ -63,6 +63,7 @@ class TestTurn:
         assert turn == {
             "turn_id": turn_id, "conversation_id": chat_id, "text": "What is photosynthesis?",
             "source": "console", "new_chat": True, "title": "What is photosynthesis?",
+            "files": [],
         }
         deltas = rig.of("chat.delta", turn_id)
         assert [d["index"] for d in deltas] == [0, 1, 2]
@@ -492,7 +493,7 @@ class TestDatabase:
                 "journal_mode", "synchronous", "foreign_keys", "secure_delete", "user_version"))
         loop = asyncio.get_running_loop()
         values = await loop.run_in_executor(rig.chat.store._executor, _check)
-        assert values == ("wal", 1, 1, 1, 1)
+        assert values == ("wal", 1, 1, 1, 2)  # user_version 2: files (step 4)
 
 
 # ---- the event loop ----

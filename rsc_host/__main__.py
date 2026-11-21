@@ -20,6 +20,7 @@ from rsc_host.config import Config, load_from_env
 from rsc_host.discovery import DiscoveryInfo, ServiceAdvertiser, resolve_robot_name
 from rsc_host.dispatch import default_dispatcher, verb
 from rsc_host.events import default_bus
+from rsc_host.file_endpoints import build_file_download_handler, build_file_upload_handler
 from rsc_host.peripherals.registry import setup as setup_peripherals
 from rsc_host.server import Server, build_ssl_context
 from rsc_host.state import StateStore, bump_startup_count
@@ -171,6 +172,20 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
     server.add_path_handler("/audio/out", build_audio_out_handler(peripherals.audio))
     server.add_path_handler("/audio/in", build_audio_in_handler(peripherals.audio))
 
+    # Files in chats and the export (step 4). Without chat both answer
+    # chat_unavailable.
+    robot_name = config.robot_name or resolve_robot_name()
+    chat_service = services.chat if services is not None else None
+    server.add_path_handler(
+        "/files/upload", build_file_upload_handler(lambda: chat_service)
+    )
+    server.add_path_handler(
+        "/files/download",
+        build_file_download_handler(
+            lambda: chat_service, robot_name=robot_name, host_version=__version__
+        ),
+    )
+
     if shutdown is None:
         shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -185,7 +200,6 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
     # LAN discovery — best effort, non-fatal on failure.
     advertiser: ServiceAdvertiser | None = None
     if config.advertise:
-        robot_name = config.robot_name or resolve_robot_name()
         advertiser = ServiceAdvertiser(
             DiscoveryInfo(
                 robot_name=robot_name,

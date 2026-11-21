@@ -12,11 +12,19 @@ text is overwritten, C9). ``PRAGMA quick_check`` at start; a damaged file is
 renamed ``chats.db.damaged-startup-<startup_count>`` and a new one started, as
 :class:`~rsc_host.state.StateStore` treats a damaged file as absent.
 
-Schema (S3-35): ``DESIGN.md`` §4.1 without ``files`` (step 4 adds it), with
-``streaming`` as a status, ``reason`` and ``truncated`` on messages, an index on
-``messages(conversation_id, id)`` and ``user_version = 1``. Answers left
-``streaming`` by a crash or power cut are marked ``stopped``, reason
-``restart``, at start.
+Schema (S3-35): ``DESIGN.md`` §4.1, with ``streaming`` as a status, ``reason``
+and ``truncated`` on messages, and an index on ``messages(conversation_id, id)``.
+Answers left ``streaming`` by a crash or power cut are marked ``stopped``,
+reason ``restart``, at start.
+
+**Files (step 4, ``user_version = 2``).** ``plans/step-4-files.md`` §1.1, plus
+``position``, ``chars``, ``read_chars`` and ``deleted`` (Kevin, 21 Nov), so
+listing, paging and the pin line never read ``data``. ``data`` is the last
+column: SQLite then reads a row's other columns without touching the pages
+that hold the file. A version 1 database gains the table at start; nothing
+else changes. A file is *unsent* while ``message_id`` is NULL. Deleting a sent
+file clears ``data`` and keeps its name and size; deleting an unsent one
+removes the row.
 """
 from __future__ import annotations
 
@@ -24,18 +32,21 @@ import asyncio
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
+
+from rsc_host.chat.files import PinnedFile, head_bytes, head_text, share
+from rsc_host.errors import BadFileError
 
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 DB_NAME = "chats.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -58,9 +69,26 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at      REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages(conversation_id, id);
+CREATE TABLE IF NOT EXISTS files (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,  -- NULL until sent
+    message_id      INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    position        INTEGER NOT NULL DEFAULT 0,     -- place in chat.send's file_ids
+    name            TEXT NOT NULL,
+    mime            TEXT NOT NULL,
+    size            INTEGER NOT NULL,
+    readable        INTEGER NOT NULL,               -- FA3
+    chars           INTEGER NOT NULL DEFAULT 0,     -- characters, when readable
+    read_chars      INTEGER NOT NULL DEFAULT 0,     -- what the model reads, set at send
+    deleted         INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL,
+    data            BLOB NOT NULL                   -- last: see the module docstring
+);
+CREATE INDEX IF NOT EXISTS files_by_message ON files(message_id);
 """
 
 _MESSAGE_COLUMNS = "id, turn_id, role, text, status, source, created_at, truncated, reason"
+_FILE_COLUMNS = "id, name, mime, size, readable, read_chars, deleted"
 
 
 class StorageFullError(Exception):
@@ -81,6 +109,14 @@ def _message(row: tuple[Any, ...]) -> dict[str, Any]:
         "id": mid, "turn_id": turn_id, "role": role, "text": text,
         "status": status, "source": source, "created_at": created_at,
         "truncated": bool(truncated), "reason": reason,
+    }
+
+
+def _file(row: tuple[Any, ...]) -> dict[str, Any]:
+    fid, name, mime, size, readable, read_chars, deleted = row
+    return {
+        "id": fid, "name": name, "mime": mime, "size": size,
+        "readable": bool(readable), "read_chars": read_chars, "deleted": bool(deleted),
     }
 
 
@@ -156,7 +192,9 @@ class ChatStore:
         assert conn is not None
         conn.executescript(_SCHEMA)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
+        if version in (0, 1):  # new, or step 3's: the script above added files
+            if version == 1:
+                log.info("chat database moved from version 1 to %d (files)", SCHEMA_VERSION)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             log.warning("chat database is version %d, this code knows %d", version, SCHEMA_VERSION)
@@ -209,11 +247,15 @@ class ChatStore:
         text: str,
         source: str,
         now: float,
-    ) -> str | None:
+        file_ids: Sequence[str] = (),
+    ) -> tuple[str, list[dict[str, Any]]] | None:
         """Save a question in one transaction, creating the chat first when
-        ``new_title`` is given. Returns the chat's title, or None (and saves
-        nothing) when an existing chat was named that doesn't exist."""
-        def _do() -> str | None:
+        ``new_title`` is given, and attach ``file_ids`` to it. Returns the
+        chat's title and the attached files, or None (and saves nothing) when
+        an existing chat was named that doesn't exist. Raises
+        :class:`BadFileError` (and saves nothing) for an unknown, already sent
+        or repeated file."""
+        def _do() -> tuple[str, list[dict[str, Any]]] | None:
             conn = self.conn
             try:
                 if new_title is not None:
@@ -230,18 +272,70 @@ class ChatStore:
                     if row is None:
                         return None
                     title = str(row[0])
-                conn.execute(
+                chars = self._unsent_chars(file_ids)
+                cur = conn.execute(
                     "INSERT INTO messages (conversation_id, turn_id, role, text, source,"
                     " status, created_at) VALUES (?, ?, 'user', ?, ?, 'done', ?)",
                     (chat_id, turn_id, text, source, now),
                 )
+                message_id = cur.lastrowid
+                shares = zip(file_ids, share(chars), strict=True)
+                for position, (file_id, read) in enumerate(shares):
+                    conn.execute(
+                        "UPDATE files SET conversation_id=?, message_id=?, position=?,"
+                        " read_chars=? WHERE id=?",
+                        (chat_id, message_id, position, read, file_id),
+                    )
                 conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, chat_id))
                 conn.commit()
+                files = [
+                    _file(r) for r in conn.execute(
+                        f"SELECT {_FILE_COLUMNS} FROM files WHERE message_id=? ORDER BY position",
+                        (message_id,),
+                    )
+                ]
             except BaseException:
                 conn.rollback()
                 raise
-            return title
+            return title, files
         return await self._call(_do)
+
+    def _unsent_chars(self, file_ids: Sequence[str]) -> list[int]:
+        """Each named file's readable characters (0 when not readable), or
+        :class:`BadFileError` when one isn't an unsent file."""
+        if len(set(file_ids)) != len(file_ids):
+            raise BadFileError("a file is named twice")
+        chars: list[int] = []
+        for file_id in file_ids:
+            row = self.conn.execute(
+                "SELECT readable, chars, message_id FROM files WHERE id=?", (file_id,)
+            ).fetchone()
+            if row is None:
+                raise BadFileError(f"unknown file: {file_id}")
+            if row[2] is not None:
+                raise BadFileError(f"file already sent: {file_id}")
+            chars.append(int(row[1]) if row[0] else 0)
+        return chars
+
+    async def add_file(
+        self,
+        file_id: str,
+        name: str,
+        mime: str,
+        data: bytes,
+        readable: bool,
+        chars: int,
+        now: float,
+    ) -> None:
+        """Store an uploaded file, not yet sent."""
+        def _do() -> None:
+            self.conn.execute(
+                "INSERT INTO files (id, name, mime, size, readable, chars, created_at, data)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (file_id, name, mime, len(data), int(readable), chars, now, data),
+            )
+            self.conn.commit()
+        await self._call(_do)
 
     async def create_chat(self, chat_id: str, title: str, now: float) -> None:
         def _do() -> None:
@@ -320,6 +414,8 @@ class ChatStore:
         def _do() -> int:
             count = self.conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
             # Every table by name, not only through the cascade (REVIEW-2 CH4).
+            # Unsent files belong to no chat: they stay until sent or expired.
+            self.conn.execute("DELETE FROM files WHERE message_id IS NOT NULL")
             self.conn.execute("DELETE FROM messages")
             self.conn.execute("DELETE FROM conversations")
             self.conn.commit()
@@ -329,7 +425,94 @@ class ChatStore:
             return int(count)
         return await self._call(_do)
 
+    async def delete_file(self, file_id: str) -> dict[str, Any] | None:
+        """``chat.file.delete``: clear a sent file's data (keeping its name and
+        size), or remove an unsent file's row. None for an unknown file;
+        ``changed`` is false when it was already deleted."""
+        def _do() -> dict[str, Any] | None:
+            row = self.conn.execute(
+                "SELECT conversation_id, message_id, deleted FROM files WHERE id=?", (file_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conversation_id, message_id, deleted = row
+            out = {"conversation_id": conversation_id, "message_id": message_id,
+                   "changed": not deleted}
+            if deleted:
+                return out
+            if message_id is None:
+                self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
+            else:
+                self.conn.execute(
+                    "UPDATE files SET data=zeroblob(0), deleted=1 WHERE id=?", (file_id,)
+                )
+            self.conn.commit()
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return out
+        return await self._call(_do)
+
+    async def delete_unsent(self, file_id: str | None = None) -> int:
+        """Remove unsent files: one (if still unsent) or, at start, all."""
+        def _do() -> int:
+            if file_id is None:
+                cur = self.conn.execute("DELETE FROM files WHERE message_id IS NULL")
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM files WHERE id=? AND message_id IS NULL", (file_id,)
+                )
+            self.conn.commit()
+            if cur.rowcount:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return int(cur.rowcount)
+        return await self._call(_do)
+
     # ---- reads ----
+
+    async def file_meta(self, file_id: str) -> dict[str, Any] | None:
+        """A file's row without its data, plus its ``rowid`` for reading."""
+        def _do() -> dict[str, Any] | None:
+            row = self.conn.execute(
+                f"SELECT rowid, {_FILE_COLUMNS} FROM files WHERE id=?", (file_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return {"rowid": row[0], **_file(row[1:])}
+        return await self._call(_do)
+
+    async def read_file(self, rowid: int, offset: int, size: int) -> bytes:
+        """Up to ``size`` bytes of a file's data from ``offset`` (b"" past its end)."""
+        def _do() -> bytes:
+            with self.conn.blobopen("files", "data", rowid, readonly=True) as blob:
+                if offset >= len(blob):
+                    return b""
+                blob.seek(offset)
+                return blob.read(size)
+        return await self._call(_do)
+
+    async def pinned(self, chat_id: str, *, with_text: bool) -> list[PinnedFile]:
+        """FA2a: the readable, undeleted files of the chat's newest question
+        that has any, in their order; with their text when ``with_text``."""
+        def _do() -> list[PinnedFile]:
+            where = "readable=1 AND deleted=0 AND read_chars>0"
+            row = self.conn.execute(
+                f"SELECT MAX(message_id) FROM files WHERE conversation_id=? AND {where}",
+                (chat_id,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return []
+            out = []
+            for rowid, fid, name, chars, read_chars in self.conn.execute(
+                f"SELECT rowid, id, name, chars, read_chars FROM files"
+                f" WHERE message_id=? AND {where} ORDER BY position",
+                (row[0],),
+            ).fetchall():
+                text = ""
+                if with_text:
+                    with self.conn.blobopen("files", "data", rowid, readonly=True) as blob:
+                        text = head_text(blob.read(head_bytes(read_chars)), read_chars)
+                out.append(PinnedFile(fid, name, chars, read_chars, text))
+            return out
+        return await self._call(_do)
 
     async def chat_title(self, chat_id: str) -> str | None:
         def _do() -> str | None:
@@ -377,8 +560,24 @@ class ChatStore:
                 ).fetchall()
             more = len(rows) > limit
             messages = [_message(r) for r in reversed(rows[:limit])]
+            self._attach_files(messages)
             return {"title": row[0], "messages": messages, "more": more}
         return await self._call(_do)
+
+    def _attach_files(self, messages: list[dict[str, Any]]) -> None:
+        """Give every message its ``files`` (none for answers), without data."""
+        by_message: dict[int, list[dict[str, Any]]] = {m["id"]: [] for m in messages}
+        ids = [m["id"] for m in messages if m["role"] == "user"]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            for r in self.conn.execute(
+                f"SELECT message_id, {_FILE_COLUMNS} FROM files WHERE message_id IN ({marks})"
+                " ORDER BY message_id, position",
+                ids,
+            ):
+                by_message[r[0]].append(_file(r[1:]))
+        for m in messages:
+            m["files"] = by_message[m["id"]]
 
     async def finished_turns(self, chat_id: str) -> list[Turn]:
         """Every finished turn of the chat, oldest first (S3-26): answered

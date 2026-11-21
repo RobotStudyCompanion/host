@@ -34,6 +34,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from rsc_host.errors import (
+    BadFileError,
     CalibrationError,
     PeripheralBusyError,
     PeripheralUnavailableError,
@@ -51,6 +52,7 @@ log = logging.getLogger(__name__)
 #: text has not been vetted for leaking internals.
 _ERROR_CODES: tuple[tuple[type[BaseException], ErrorCode], ...] = (
     (PeripheralBusyError, ErrorCode.PERIPHERAL_BUSY),
+    (BadFileError, ErrorCode.BAD_FILE),
     (PeripheralUnavailableError, ErrorCode.PERIPHERAL_UNAVAILABLE),
     (NotImplementedError, ErrorCode.PERIPHERAL_UNAVAILABLE),
     (CalibrationError, ErrorCode.INVALID_ARGS),

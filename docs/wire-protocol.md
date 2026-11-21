@@ -5,15 +5,17 @@ for anyone building a client, Python, TypeScript, browser JS, or otherwise.
 
 ## Endpoints
 
-Three WebSocket paths on one port (default `8765`):
+Five WebSocket paths on one port (default `8765`):
 
 | Path | Direction | Payload | Purpose |
 |---|---|---|---|
 | `/` | duplex | JSON text frames | Control channel, commands, acks, events |
 | `/audio/out` | client → daemon | binary frames | WAV upload for playback |
 | `/audio/in` | daemon → client | binary frames | Raw PCM from the capture session |
+| `/files/upload` | client → daemon | one JSON frame, binary frames, one JSON answer | A file for a chat question |
+| `/files/download` | daemon → client | one JSON request, one JSON answer, binary frames | A chat's file, or the research export |
 
-All three require authentication.
+All five require authentication.
 
 ## Keepalive
 
@@ -117,6 +119,7 @@ omitted when empty.
 | `UNAUTHENTICATED` | No valid token |
 | `RATE_LIMITED` | Per-verb rate limit exceeded |
 | `INTERNAL_ERROR` | Unexpected exception; see host logs |
+| `BAD_FILE` | `chat.send` named a file that is unknown, already sent, or named twice |
 
 Unknown codes should be treated as `INTERNAL_ERROR` for forward compatibility.
 
@@ -496,13 +499,14 @@ nothing is published for it. Any console may stop the running answer.
 
 | Verb | Args | Result |
 |---|---|---|
-| `chat.send` | `{"text", "conversation_id"?}` | `{"turn_id", "conversation_id", "new_chat"}`, at once |
+| `chat.send` | `{"text", "conversation_id"?, "file_ids"?: [up to 5]}` | `{"turn_id", "conversation_id", "new_chat"}`, at once |
 | `chat.stop` | `{"turn_id"?}` | `{"stopped": bool}` |
 | `chat.status` |, | See below |
 | `chat.list` |, | `{"chats": [...], "active_id"}` |
-| `chat.get` | `{"id", "before"?, "limit"?: 1..200}` | `{"id", "title", "messages", "more", "streaming"}` |
+| `chat.get` | `{"id", "before"?, "limit"?: 1..200}` | `{"id", "title", "messages", "more", "streaming", "pinned"}` |
 | `chat.delete` | `{"id"}` | `{"id"}` |
 | `chat.delete_all` | `{"confirm": true}` | `{"deleted": <number of chats>}` |
+| `chat.file.delete` | `{"id"}` (a file id) | `{"deleted": true}` |
 | `llm.status` |, | `{"model", "ready", "loaded", "error"?}` |
 
 **`chat.send`.** `text` is 1 to 2,000 characters and not only whitespace;
@@ -520,6 +524,11 @@ follows as events.
   in `chat.status`). Ollama being down or the model missing does **not** refuse
   the question: it is accepted and its answer ends `failed` with reason
   `llm_unavailable` or `model_missing`.
+- **`file_ids`** attaches files uploaded over [`/files/upload`](#filesupload-a-file-for-a-question)
+  and not sent yet, in that order (see [files in chats](#files-in-chats)). More
+  than 5 is `INVALID_ARGS`. An unknown id, an id already sent, or one named
+  twice refuses the whole send with `BAD_FILE`: nothing is saved or published,
+  and the files stay unsent. The question still needs its text.
 
 **`chat.stop`.** Without `turn_id`, stops whatever is running. With one, stops
 it only if it is the running turn. `stopped` is `false` when nothing was
@@ -534,7 +543,8 @@ still loading or reading the prompt, and the answer ends `stopped` with reason
  "turn_id": "5f0c…", "conversation_id": "a81e…", "active_id": "a81e…",
  "storage_ok": true, "free_mb": 20480,
  "llm": {"model": "qwen3:1.7b", "ready": true},
- "startup_count": 7}
+ "startup_count": 7,
+ "pinned": {"file_ids": ["9d1c…"], "read_chars": 1500, "total_chars": 9200}}
 ```
 
 | Field | Meaning |
@@ -548,6 +558,7 @@ still loading or reading the prompt, and the answer ends `stopped` with reason
 | `free_mb` | Whole MB free on the state folder's disk, or `null` |
 | `llm` | `model`; `ready` once the model has answered a warm-up or a question; `error` after the last attempt failed, as a reason code (`llm_unavailable`, `model_missing`, `error`) |
 | `startup_count` | As in `status` |
+| `pinned` | The current chat's pinned file, as in `chat.get`, or `null` (also with no current chat) |
 
 **The current chat** (`active_id`) is the chat the robot's own button will add
 to (from step 6). It moves only when a turn is added to a chat. Opening a chat in
@@ -579,12 +590,15 @@ for scrolling up. `more` is `true` when older messages exist. An unknown `id` is
  "messages": [
    {"id": 41, "turn_id": "5f0c…", "role": "user", "text": "What is photosynthesis?",
     "status": "done", "source": "console", "created_at": 1763460000.5,
-    "truncated": false, "reason": null},
+    "truncated": false, "reason": null,
+    "files": [{"id": "9d1c…", "name": "notes.md", "mime": "text/markdown", "size": 9200,
+               "readable": true, "read_chars": 1500, "deleted": false}]},
    {"id": 42, "turn_id": "5f0c…", "role": "assistant", "text": "Photosynthesis is how plants turn light into food. ",
     "status": "streaming", "source": "console", "created_at": 1763460003.9,
-    "truncated": false, "reason": null}],
+    "truncated": false, "reason": null, "files": []}],
  "more": false,
- "streaming": {"turn_id": "5f0c…", "next_index": 1}}
+ "streaming": {"turn_id": "5f0c…", "next_index": 1},
+ "pinned": {"file_ids": ["9d1c…"], "read_chars": 1500, "total_chars": 9200}}
 ```
 
 | Field | Values |
@@ -594,6 +608,12 @@ for scrolling up. `more` is `true` when older messages exist. An unknown `id` is
 | `source` | `console` (`voice` and `routine` come later) |
 | `truncated` | `true` when the 200-token cap ended the answer |
 | `reason` | For `stopped` and `failed`, as in `chat.done`; otherwise `null` |
+| `files` | The question's files, in the order they were attached; `[]` for answers. See [files in chats](#files-in-chats) |
+
+`pinned` is the file the model is reading in this chat, or `null`: `file_ids`
+(one question's files), `read_chars` (how many characters of them it reads) and
+`total_chars` (how many they have). For the line "The robot is reading notes.md
+(first 1,500 of 9,200 characters)".
 
 `streaming` is set while this chat's answer is being written, else `null`. The
 streaming answer's `text` is everything sent so far as `chat.delta`, and
@@ -609,6 +629,50 @@ verbs. If the answer being written belongs to what is deleted, it is stopped
 first (reason `deleted`). Deleted text is overwritten on disk
 (`secure_delete`), and `chat.delete_all` also compacts the database file. This is
 the privacy button.
+
+#### Files in chats
+
+A file is uploaded first ([`/files/upload`](#filesupload-a-file-for-a-question)),
+then attached by naming it in `chat.send`'s `file_ids`. Every file is stored
+and shown in its chat; at most 20 MB each, and an upload is refused when the
+robot would have less than 200 MB free after it. Files are fetched over
+[`/files/download`](#filesdownload-a-file-or-the-export). A file never sent is
+deleted after 1 hour, and at every start.
+
+| Field | Meaning |
+|---|---|
+| `id` | The file's id (a UUID) |
+| `name`, `mime`, `size` | As uploaded; `size` in bytes. Kept after a delete |
+| `readable` | `true` when the model can read it: the name ends in `.txt` or `.md` (any case) and the content is valid UTF-8. Anything else is "not read by the robot" |
+| `read_chars` | How many characters the model reads, 0 when not readable. One question's files share **1,500 characters**, in the order attached: each takes what it has until they run out |
+| `deleted` | `true` after `chat.file.delete` |
+
+**What the model reads (the pin).** The readable files of the chat's newest
+question that has any are *pinned*: they are one `user` message right under the
+system prompt in every later turn of that chat, so follow-up questions see them:
+
+```text
+The student shared notes.md (first 1,500 of 9,200 characters):
+<the first 1,500 characters>
+```
+
+(`The student shared notes.md:` when it is read whole; a blank line between
+files). While a file is pinned the history room is 800 tokens minus this
+message, so the prompt is never longer than without files. The system prompt
+and the pin start every prompt of the chat byte for byte, so Ollama reads the
+file once, when it is attached, not on every question. A later question with a
+readable file replaces the pin. The pin is worked out from the saved messages,
+so it is the same after a restart. The saved question is the text alone.
+
+**`chat.file.delete`** clears a sent file's contents (overwritten on disk) and
+keeps its name and size, so its message can still show "notes.md (deleted)",
+then publishes `chat.file.deleted`. A deleted pinned file ends the pin: the
+newest earlier question with a readable, undeleted file is pinned instead, if
+there is one. On a file never sent it removes the file entirely (the event has
+`conversation_id` and `message_id` `null`). Deleting an already deleted file
+returns `{deleted: true}` again with no event; an unknown id is `INVALID_ARGS`.
+Deleting a chat deletes its files; `chat.delete_all` deletes every sent file
+(files not sent yet belong to no chat and stay until sent or expired).
 
 **`llm.status`.** Read-only. `loaded` is whether Ollama has the model in memory
 right now (`/api/ps`); `ready` and `error` are as in `chat.status`. When Ollama
@@ -654,9 +718,11 @@ model between requests: `think: false`, `keep_alive: -1` (never unloaded),
 anyway. When the daemon starts it sends an empty request so the model loads,
 and retries every 30 s until that works; a question sent before then is
 accepted and simply waits for the load. The model reads the system prompt
-(`settings.get`), at most the 4 latest earlier turns of the chat and about 800
-tokens of them, and the question. When either limit is passed, the oldest half
-of that history is dropped at once. Every turn is still saved in full.
+(`settings.get`), the chat's pinned file if any ([files in chats](#files-in-chats)),
+at most the 4 latest earlier turns of the chat and about 800 tokens of them
+(less the pinned file), and the question. When either limit is passed, the
+oldest half of that history is dropped at once. Every turn is still saved in
+full.
 
 ### Settings
 
@@ -716,7 +782,17 @@ Any change publishes `research.changed`.
 The log is JSON Lines in `<state folder>/logs/`: one file per start,
 `startup-<startup_count>-<part>.jsonl` (`startup-0007-01.jsonl`), with the next
 part started at 10 MB. Files are never renamed or deleted by the daemon. It
-holds timings and ids only, never chat text. `scripts/timing_report.py` reads it.
+holds timings and ids only, never chat text or file names. `scripts/timing_report.py` reads it.
+
+Lines about files, while measuring: `file` `upload` `{size, readable,
+read_chars}` for each upload (`read_chars` is what the model would read of that
+file alone, at most 1,500), `file` `export` `{bytes, seconds}` after an export,
+and `llm_request` carries `file_characters`, the characters of the pinned files
+in that prompt.
+
+**The export.** `/files/download` with `{"export": true}` sends one zip of
+everything on the robot, only while `measure` or `waiting` is on (otherwise
+`not_research`). See [`/files/download`](#filesdownload-a-file-or-the-export).
 
 ---
 
@@ -739,11 +815,12 @@ holds timings and ids only, never chat text. `scripts/timing_report.py` reads it
 | `audio.mic_mute` | `{"mic_muted", "controls"}` |
 | `system.poweroff` / `system.reboot` | `{"pending": true}`, or `{"scheduled": false, "failed": true, "reason"}` if logind refuses after scheduling |
 | `cyd.state` | `{"mood", "cycle", "bright", "auto_bright", "reports"}`; see below |
-| `chat.turn` | `{"turn_id", "conversation_id", "text", "source", "new_chat", "title"}` |
+| `chat.turn` | `{"turn_id", "conversation_id", "text", "source", "new_chat", "title", "files"}` |
 | `chat.delta` | `{"turn_id", "index", "text"}` |
 | `chat.done` | `{"turn_id", "conversation_id", "outcome", "reason"?, "text", "truncated"}` |
 | `chat.updated` | `{"conversation_id"?, "deleted"?}` |
 | `chat.active` | `{"conversation_id"}`, a chat id or `null` |
+| `chat.file.deleted` | `{"id", "conversation_id", "message_id"}` |
 | `robot.state` | `{"state", "turn_id"?}` |
 | `settings.changed` | Same as the `settings.get` result |
 | `research.changed` | Same as the `research.status` result |
@@ -802,11 +879,12 @@ are in `chat.get`'s `created_at` and in the research log.
 
 | Topic | When | Data |
 |---|---|---|
-| `chat.turn` | A question was accepted and saved. Every console shows the question when this arrives, including the one that sent it | `turn_id`, `conversation_id`, `text`, `source` (`console`), `new_chat`, `title` (the chat's title) |
+| `chat.turn` | A question was accepted and saved. Every console shows the question when this arrives, including the one that sent it | `turn_id`, `conversation_id`, `text`, `source` (`console`), `new_chat`, `title` (the chat's title), `files` (as in `chat.get`) |
 | `chat.delta` | A piece of the answer | `turn_id`, `index` (from 0), `text` |
 | `chat.done` | The turn ended, always exactly once per `chat.turn` | `turn_id`, `conversation_id`, `outcome`, `reason` (not for `done`), `text` (the whole final answer), `truncated` |
 | `chat.updated` | The chat list changed | `{"conversation_id"}` when a question was saved (a new chat, or a new `last_at`) and again when its turn ended (`messages` changed); `{"conversation_id", "deleted": true}` after `chat.delete`; `{"deleted": true}` after `chat.delete_all`. Never per delta |
 | `chat.active` | The current chat moved or was cleared | `{"conversation_id": "…"}` or `{"conversation_id": null}` |
+| `chat.file.deleted` | `chat.file.delete` deleted a file | `{"id", "conversation_id", "message_id"}`; both `null` for a file never sent. The console marks it deleted and re-reads `pinned` |
 | `robot.state` | The robot's state changed | `{"state": "thinking", "turn_id": "…"}` from the accepted `chat.send` until `chat.done`, then `{"state": "idle"}` |
 
 Per turn the order is `chat.turn`, then `chat.active` if the current chat moved,
@@ -854,6 +932,67 @@ current robots is 48000. Do not assume 16 kHz.
 Ends when the client closes, when the daemon stops capture, or on a zero-length
 frame used as an end-of-stream sentinel. A second concurrent client gets a
 `1013` close, one capture session at a time.
+
+### `/files/upload`: a file for a question
+
+1. Send one text frame: `{"name", "mime", "size"}`.
+2. Send binary frames (each under 1 MiB) until `size` bytes have gone.
+3. The daemon answers with one text frame and closes:
+   `{"ok": true, "file": {"id", "name", "mime", "size", "readable"}}`, or
+   `{"ok": false, "error": {"code", "message"}}`.
+
+The file is then *unsent* until `chat.send` names it (see
+[files in chats](#files-in-chats)).
+
+- `name`: 1 to 255 characters, no `/`, `\` or control characters, not `.` or
+  `..`. `mime`: up to 255 characters; `""` is stored as
+  `application/octet-stream`. `size`: 0 to 20 MB (20,971,520 bytes).
+- `too_large`, `busy` and `storage_low` are decided from the header, so the
+  answer can come before any data is sent.
+- A connection that closes before `size` bytes stores nothing (there's no one
+  to answer).
+
+| Code | When |
+|---|---|
+| `bad_header` | The first frame isn't a JSON object with a good `name`, `mime` and `size`, or a text frame arrives inside the data |
+| `too_large` | `size` is over 20 MB |
+| `busy` | 2 uploads are running already (for the whole robot) |
+| `storage_low` | The robot would have less than 200 MB free after this file |
+| `size_mismatch` | More bytes came than `size` said |
+| `timeout` | Nothing arrived for 30 s, the header included. Nothing is stored |
+| `chat_unavailable` | Chat isn't running (see `chat.status`) |
+
+### `/files/download`: a file, or the export
+
+1. Send one text frame: `{"id"}` for a file, or `{"export": true}`.
+2. The daemon answers `{"ok": true, "name", "mime", "size"}`, then sends the
+   bytes as binary frames of 256 KiB (the last one shorter; none for an empty
+   file), then closes. Or it answers `{"ok": false, "error": {"code", "message"}}`.
+
+| Code | When |
+|---|---|
+| `bad_header` | Not `{"id": "…"}` or `{"export": true}` (both at once is refused too) |
+| `not_found` | No such file, or it was deleted |
+| `not_research` | An export while neither `measure` nor `waiting` is on |
+| `storage_low` | No room for the export's temporary files above the 200 MB floor |
+| `chat_unavailable` | Chat isn't running |
+
+**The export** is one zip of everything on the robot (every participant, every
+chat), named `rsc-export-s<startup_count>-<YYYYMMDD-HHMM>.zip`
+(`rsc-export-s0007-20261121-1437.zip`; the robot's local time, which can be
+wrong offline, while the start count can't):
+
+| Path in the zip | What it is |
+|---|---|
+| `manifest.json` | `{"robot", "host_version", "startup_count", "made_at", "measure", "waiting"}`; `made_at` in Unix seconds |
+| `timing/startup-NNNN-PP.jsonl` | Every timing log file, as is (`scripts/timing_report.py timing/` reads them) |
+| `chats.db` | A consistent snapshot of the chat database (SQLite's backup API), one self-contained file |
+| `chats.json` | `{"chats": [{"id", "title", "created_at", "last_at", "messages": [...]}]}`; each message's `files` have `path`, the file's place in the zip (`null` when deleted) |
+| `files/<chat id>/<name>` | Every stored file; a repeated name gets ` (2)` before its extension (`notes (2).md`) |
+
+The zip is built in a temporary file in the state folder, sent, then deleted
+(one left by a crash is deleted at the next start). Files never sent aren't in
+it.
 
 ---
 
