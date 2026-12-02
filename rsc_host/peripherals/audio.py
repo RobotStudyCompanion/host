@@ -68,6 +68,14 @@ class Audio:
         #: once chat has started; None means nothing is guarded.
         self.guard: Callable[[], bool] | None = None
 
+        #: True for the whole answer, thinking included (VC4).
+        self.answering: Callable[[], bool] | None = None
+
+    def check_idle(self) -> None:
+        """The sound test's check: refused while the robot is busy at all (VC4)."""
+        if self.answering is not None and self.answering():
+            raise PeripheralBusyError(BUSY_MESSAGE)
+
     def check_free(self) -> None:
         """Raise :class:`PeripheralBusyError` while the voice turn owns the audio."""
         if self.guard is not None and self.guard():

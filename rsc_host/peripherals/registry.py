@@ -891,6 +891,8 @@ async def setup(
 
         import numpy as np
 
+        audio.check_idle()
+
         fmt = audio.capture_format()
         rate = int(fmt["samplerate"])
         channels = int(fmt["channels"])

@@ -75,6 +75,7 @@ async def start_services(
     if voice_io is not None:
         robot.light = voice_io.button_led
         voice_io.audio.guard = robot.voice_busy
+        voice_io.audio.answering = lambda: robot.busy
     unavailable = None
     if not store.available or startup_count is None:
         unavailable = f"no writable state folder ({store.reason})"

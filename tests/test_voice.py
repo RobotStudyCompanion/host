@@ -278,6 +278,34 @@ class TestListening:
         await rig.until(lambda: rig.of("chat.listen.done"))
         assert rig.of("chat.listen.done")[0]["outcome"] == "heard"
 
+    @pytest.mark.parametrize("start", ["zeros", "quiet", "burst"])
+    async def test_first_recording_ends_on_silence(self, rig, start, caplog) -> None:
+        # F11: the sound card is still starting, then a room at -45 dBFS.
+        caplog.set_level("INFO", logger="rsc_host.voice.listen")
+        await rig.ok("research.set", measure=True)
+        first = {"zeros": bytes(48000), "quiet": room(0.8, 5.0), "burst": speech(0.45, 30000)}
+        await rig.tap()
+        await rig.until_listening()
+        noise = 32768 * 10 ** (-45 / 20)
+        for part in (first[start], room(0.5, noise), speech(1.0, 5000), room(1.4, noise)):
+            await rig.feed(part)
+            await asyncio.sleep(0.05)
+        await rig.until(lambda: rig.of("chat.listen.done"))
+        assert rig.of("chat.listen.done")[0]["outcome"] == "heard"
+        [end] = [x["data"] for x in await rig.log_lines()
+                 if (x["service"], x["event"]) == ("listen", "end")]
+        assert end["how"] == "silence"
+        assert "question ended (silence): room -4" in caplog.text
+        await rig.ok("chat.stop")
+
+    async def test_talking_until_the_press_in_a_quiet_room(self, rig) -> None:
+        await rig.ok("chat.listen")
+        await rig.until_listening()
+        await rig.feed(room(0.9, 10.0), speech(1.0))
+        await rig.ok("chat.listen.stop")
+        await rig.until(lambda: rig.of("chat.listen.done"))
+        assert rig.of("chat.listen.done")[0]["outcome"] == "heard"
+
     async def test_nothing_heard(self, rig, stt) -> None:
         before = len(rig.duties())
         await rig.tap()

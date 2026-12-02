@@ -84,7 +84,10 @@ async def test_guard_on_the_verbs(robot, state) -> None:
         ("audio.play_url", {"url": "http://127.0.0.1:9/x.wav"}),
         ("audio.capture.tune", {"gain_db": 1.0}),
     ):
-        refused = state != "thinking" and (verb != "audio.capture.tune" or state == "listening")
+        refused = (
+            verb == "audio.selftest"   # for the whole answer (VC4)
+            or (state != "thinking" and (verb != "audio.capture.tune" or state == "listening"))
+        )
         if refused:
             ack = await robot.rig.cmd(verb, **args)
             assert (ack.code, ack.message) == (
@@ -95,6 +98,26 @@ async def test_guard_on_the_verbs(robot, state) -> None:
             assert (await robot.rig.cmd(verb, **args)).ok
     assert robot.state == state
     await robot.rig.ok("chat.stop")
+
+
+async def test_sound_test_and_answers(robot) -> None:
+    """VC4: refused while a typed question is answered too, allowed when idle."""
+    test = {"seconds": 0.5, "settle_ms": 0, "playback": False}
+    robot.fake.mode = "stall"
+    await robot.rig.send()
+    assert robot.state == "thinking"
+    ack = await robot.rig.cmd("audio.selftest", **test)
+    assert (ack.code, ack.message) == (ErrorCode.PERIPHERAL_BUSY, "The robot is answering")
+    assert not robot.p.audio.is_capturing
+    queue = await robot.p.audio.start_capture()   # other sound paths: as before
+    await robot.p.audio.stop_capture(queue)
+    await robot.rig.ok("chat.stop")
+    await robot.rig.until(lambda: robot.state == "idle")
+
+    running = asyncio.create_task(robot.rig.cmd("audio.selftest", **test))
+    await robot.rig.until(lambda: robot.p.audio.is_capturing)
+    robot.p.audio_backend.emit_capture(room(0.2))
+    assert (await running).ok
 
 
 @pytest.mark.parametrize("verb", ["audio.stop_play", "audio.capture.stop"])

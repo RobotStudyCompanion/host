@@ -359,7 +359,7 @@ and the microphone belong to the voice turn. `audio.selftest`,
 with `PERIPHERAL_BUSY` and `The robot is answering`, the connections with a
 `1013` close and that message), and `audio.stop_play` and `audio.capture.stop` act as
 `chat.stop`, with their usual `{}` result. While the robot is `thinking` they
-work as always. A sound or recording that was already going when listening, or
+work as always, except `audio.selftest`, which is refused for the whole answer. A sound or recording that was already going when listening, or
 the robot's speech, begins is stopped. While the robot listens it records at
 48 kHz (the earlier rate comes back afterwards), and `audio.capture.tune` is
 refused as busy. See [voice](#voice).

@@ -38,42 +38,94 @@ class TestLoudness:
 
     def test_never_below_the_floor(self) -> None:
         assert FLOOR_DBFS == -50.0
-        assert judge((0.2, -90.0), (0.5, -51.0)).voice_started is None
-        assert judge((0.2, -90.0), (0.5, -50.0)).voice_started is not None
+        assert judge((0.2, -90.0), (0.5, -51.0), (0.2, -90.0)).voice_started is None
+        assert judge((0.2, -90.0), (0.5, -50.0), (0.2, -90.0)).voice_started is not None
 
     def test_digital_silence(self) -> None:
         silent = level_dbfs(np.zeros(960, dtype="<i2"))
         assert math.isfinite(silent)
-        assert judge((0.2, silent), (0.5, -30.0)).voice_started is not None
+        assert judge((0.2, silent), (0.5, -30.0), (0.2, -70.0)).voice_started is not None
 
     def test_0_1_s_in_a_row_starts_it(self) -> None:
-        assert judge((0.2, -60.0), (0.08, -30.0), (0.2, -60.0)).voice_started is None
-        assert judge((0.2, -60.0), (0.1, -30.0)).voice_started is not None
+        assert judge((0.2, -58.0), (0.08, -30.0), (0.2, -58.0)).voice_started is None
+        assert judge((0.2, -58.0), (0.1, -30.0)).voice_started is not None
 
     def test_two_knocks_dont(self) -> None:
-        assert judge((0.2, -60.0), *[(0.06, -30.0), (0.1, -60.0)] * 5).voice_started is None
+        assert judge((0.2, -58.0), *[(0.06, -30.0), (0.1, -58.0)] * 5).voice_started is None
 
     def test_voiced_and_end(self) -> None:
-        got = judge((0.2, -60.0), (0.5, -30.0), (0.4, -60.0), (0.3, -30.0), (0.6, -60.0))
+        got = judge((0.2, -58.0), (0.5, -30.0), (0.4, -58.0), (0.3, -30.0), (0.6, -58.0))
         assert got.voiced_s == pytest.approx(0.8)
         assert got.voice_ended == pytest.approx(1.4)
         assert got.quiet_for(2.0) == pytest.approx(0.6)
 
     def test_a_quieter_room_later_judges_it_all_again(self) -> None:
-        got = judge((1.0, -30.0), (0.4, -60.0))
-        assert got.room == -60.0
+        got = judge((1.0, -30.0), (0.4, -58.0))
+        assert got.room == -58.0
         assert got.voice_started == pytest.approx(0.0, abs=1e-9)
         assert got.voiced_s == pytest.approx(1.0)
         assert got.voice_ended == pytest.approx(1.0)
 
     def test_a_louder_room_later_doesnt_raise_it(self) -> None:
-        assert judge((0.2, -60.0), (2.0, -45.0)).room == -60.0
+        assert judge((0.2, -58.0), (2.0, -45.0)).room == -58.0
 
     @pytest.mark.parametrize(("seconds", "heard"), [(0.28, False), (0.3, True)])
     def test_minimum(self, seconds, heard) -> None:
-        got = judge((0.2, -60.0), (seconds, -30.0))
+        got = judge((0.2, -58.0), (seconds, -30.0))
         rec = Recording("silence", False, b"", got.voiced_s, None, None)
         assert rec.heard is heard
+
+
+class TestFirstRecording:
+    """F11: a sound card that is still starting must not set the room's level."""
+
+    ROOM, VOICE = -45.0, -25.0
+
+    def ends(self, *start: tuple[float, float], room: float = ROOM) -> tuple[bool, Loudness]:
+        """A start, a second of room, 2 s of voice, then room to the cap."""
+        loudness, at = Loudness(), 0.0
+        for seconds, level in (*start, (1.0, room), (2.0, self.VOICE), (11.0, room)):
+            for _ in range(round(seconds / WINDOW_S)):
+                at += WINDOW_S
+                loudness.add(level, at)
+                if loudness.quiet_for(at) >= 1.0 - WINDOW_S / 2:
+                    return True, loudness
+        return False, loudness
+
+    @pytest.mark.parametrize("start", [
+        [],
+        [(0.04, -120.0)], [(0.1, -120.0)], [(0.5, -120.0)], [(1.0, -120.0)],   # zeros
+        [(0.6, -80.0)], [(0.6, -65.0)],                                       # very quiet
+        [(0.5, -120.0), (0.02, -10.0), (0.3, -120.0)],                        # a click in it
+    ])
+    def test_quiet_start_ends_on_silence(self, start) -> None:
+        ended, got = self.ends(*start)
+        assert ended and got.room == self.ROOM
+        assert got.voiced_s == pytest.approx(2.0)
+
+    def test_loud_start_ends_on_silence(self) -> None:
+        # The room comes down again after a burst. The burst counts as sound.
+        ended, got = self.ends((0.2, -5.0))
+        assert ended and got.room == self.ROOM
+
+    def test_zeros_in_the_middle(self) -> None:
+        got = judge((0.5, self.ROOM), (0.2, -120.0), (1.0, self.ROOM))
+        assert got.room == self.ROOM and got.voice_started is None
+
+    def test_nobody_speaks_after_a_quiet_start(self) -> None:
+        got = judge((0.6, -120.0), (14.0, self.ROOM))
+        assert got.voice_started is None
+
+    @pytest.mark.parametrize("room", [-60.0, -65.0, -80.0])
+    def test_a_truly_quiet_room(self, room) -> None:
+        ended, got = self.ends(room=room)
+        assert ended and got.voiced_s == pytest.approx(2.0)
+
+    def test_a_press_with_no_pause_in_a_quiet_room(self) -> None:
+        got = judge((0.6, -65.0), (1.5, self.VOICE))
+        assert got.voice_started is None   # only their voice to go by, so far
+        got.pressed()
+        assert got.voiced_s == pytest.approx(1.5)
 
 
 class TestResampling:

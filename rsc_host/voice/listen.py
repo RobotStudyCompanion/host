@@ -8,6 +8,12 @@ numbers: Kevin, 2 Dec):
 * **The room's level** is the quieter half of the first :data:`ROOM_S` after the
   trim. It only ever goes down: if a quieter stretch comes, such as when the user
   was already talking at the start, the whole recording is judged again by it.
+* **What isn't the room (F11).** The first recording after a start can begin
+  with the sound card still silent. Measured, that would pin the room so low
+  that the room's own noise counts as a voice, and the question never ends. So
+  windows of pure zeros never count, and nothing counts until the sound has been
+  above :data:`NO_EFFECT_DBFS` for :data:`START_S`. A room quieter than that is
+  measured in the pauses instead, where it comes back.
 * **A window is loud** when it is :data:`VOICE_DB` above the room, and at least
   :data:`FLOOR_DBFS`.
 * **The user's voice starts** with :data:`START_S` of loud sound in a row, so a
@@ -41,6 +47,8 @@ START_S = 0.1
 MIN_VOICE_S = 0.3
 VOICE_DB = 9.0
 FLOOR_DBFS = -50.0
+#: A room quieter than this makes no difference: the floor decides then.
+NO_EFFECT_DBFS = FLOOR_DBFS - VOICE_DB
 
 WINDOW_S = 0.02
 WINDOW = int(RECORD_RATE * WINDOW_S)
@@ -67,6 +75,9 @@ class Loudness:
         self.loud_windows = 0
         self._levels: list[float] = []
         self._times: list[float] = []
+        self._room_levels: list[float] = []   # the windows the room is measured on
+        self._start_windows = 0
+        self._starting = True                 # nothing above NO_EFFECT_DBFS yet
 
     @property
     def voiced_s(self) -> float:
@@ -75,15 +86,37 @@ class Loudness:
     def add(self, level: float, ended_at: float) -> None:
         self._levels.append(level)
         self._times.append(ended_at)
-        if len(self._levels) < _ROOM_WINDOWS:
-            return
-        recent = sorted(self._levels[-_ROOM_WINDOWS:])[: _ROOM_WINDOWS // 2]
-        quiet = sum(recent) / len(recent)
-        if self.room is None or quiet < self.room:
-            self.room = quiet
+        if self._starting:
+            run = self._levels[-_START_WINDOWS:]
+            if len(run) < _START_WINDOWS or min(run) < NO_EFFECT_DBFS:
+                return
+            self._starting = False
+            self._start_windows = len(self._levels) - _START_WINDOWS
+            self._room_levels = run
+        elif level > _SILENT_DBFS:
+            self._room_levels.append(level)
+        if len(self._room_levels) >= _ROOM_WINDOWS:
+            recent = sorted(self._room_levels[-_ROOM_WINDOWS:])[: _ROOM_WINDOWS // 2]
+            quiet = sum(recent) / len(recent)
+            if self.room is None or quiet < self.room:
+                self.room = quiet
+                self._judge_again()
+                return
+        self._judge(len(self._levels) - 1)
+
+    @property
+    def quiet_start(self) -> int:
+        """How many windows at the start were too quiet to measure the room on."""
+        if self._starting:
+            return len(self._levels)
+        return self._start_windows
+
+    def pressed(self) -> None:
+        """The user ended the question. With no pause to measure a quiet room
+        in, their voice itself set the level: judge by the floor instead."""
+        if self.voice_started is None:
+            self.room = NO_EFFECT_DBFS if self.room is None else min(self.room, NO_EFFECT_DBFS)
             self._judge_again()
-        else:
-            self._judge(len(self._levels) - 1)
 
     def quiet_for(self, now: float) -> float:
         """Seconds since the last loud window, 0 before the voice starts."""
@@ -96,8 +129,9 @@ class Loudness:
             self._judge(n)
 
     def _is_loud(self, n: int) -> bool:
-        assert self.room is not None
-        return n >= 0 and self._levels[n] >= max(self.room + VOICE_DB, FLOOR_DBFS)
+        if self.room is None or n < 0:
+            return False
+        return self._levels[n] >= max(self.room + VOICE_DB, FLOOR_DBFS)
 
     def _judge(self, n: int) -> None:
         if not self._is_loud(n):
@@ -202,12 +236,14 @@ class Listener:
                     take.add(frame.result())
                 while not queue.empty():
                     take.add(queue.get_nowait())
+                take.pressed()
         finally:
             for waiting in (frame, ended):
                 if waiting is not None:
                     waiting.cancel()
             await self._audio.stop_capture(queue)
         assert self._how is not None
+        log.info("question ended (%s): %s", self._how, take.summary())
         return Recording(
             how=self._how, failed=failed, pcm=take.pcm,
             voiced_s=take.loudness.voiced_s,
@@ -229,6 +265,20 @@ class _Take:
     @property
     def pcm(self) -> bytes:
         return bytes(self._raw[self._trim:])
+
+    def pressed(self) -> None:
+        # Only after a quiet start: otherwise the room was measured properly.
+        if self.loudness.quiet_start:
+            self.loudness.pressed()
+
+    def summary(self) -> str:
+        """Levels for the journal, to see on the robot what the room was."""
+        room = self.loudness.room
+        return (
+            f"room {'unknown' if room is None else f'{room:.0f} dBFS'}, "
+            f"quiet start {self.loudness.quiet_start} windows, "
+            f"voice {self.loudness.voiced_s:.1f} s of {len(self.pcm) / (2 * RECORD_RATE):.1f} s"
+        )
 
     def add(self, data: bytes) -> bool:
         """Add a frame. True once the user has been quiet for long enough."""
