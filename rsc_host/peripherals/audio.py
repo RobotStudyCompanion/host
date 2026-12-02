@@ -12,6 +12,11 @@ Wraps :class:`~rsc_host.hal.base.AudioBackend` with:
   and forwards. A session ends when the client disconnects or calls
   ``audio.capture.stop``.
 
+* **The voice guard (V9)** — while ``guard()`` is true (the robot listens,
+  transcribes or speaks), everyone else's play and capture requests are refused
+  as busy. The voice turn itself passes ``voice=True``, which also stops
+  whatever was already playing or recording.
+
 The peripheral doesn't own the network transport — the server layer opens
 ``/audio/out`` and ``/audio/in`` and calls the methods here. Keeps the
 peripheral testable against fake backends without any network.
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 from rsc_host.errors import PeripheralBusyError
 from rsc_host.events import EventBus
@@ -27,6 +33,9 @@ from rsc_host.hal.base import AudioBackend
 from rsc_host.protocol import Event
 
 log = logging.getLogger(__name__)
+
+#: C1's message, also what V9's refusals say (Kevin, 2 Dec).
+BUSY_MESSAGE = "The robot is answering"
 
 
 class PlaybackBusyError(PeripheralBusyError):
@@ -52,6 +61,17 @@ class Audio:
         self._capture_queue: asyncio.Queue[bytes] | None = None
         self._capture_lock = asyncio.Lock()
         self._capture_loop: asyncio.AbstractEventLoop | None = None
+        self._capture_is_voice = False
+        self._restore_rate: int | None = None
+
+        #: True while the voice turn owns the speaker and microphone (V9). Set
+        #: once chat has started; None means nothing is guarded.
+        self.guard: Callable[[], bool] | None = None
+
+    def check_free(self) -> None:
+        """Raise :class:`PeripheralBusyError` while the voice turn owns the audio."""
+        if self.guard is not None and self.guard():
+            raise PeripheralBusyError(BUSY_MESSAGE)
 
     # ---- Playback ----
 
@@ -72,6 +92,7 @@ class Audio:
                        when another clip is playing.
         """
         async with self._play_lock:
+            self.check_free()
             if self.is_playing:
                 if not preempt:
                     raise PlaybackBusyError("another clip is currently playing")
@@ -126,6 +147,7 @@ class Audio:
         channels: int,
         sample_width: int = 2,
         preempt: bool = False,
+        voice: bool = False,
     ) -> None:
         """Stream raw PCM chunks through the local sink with low latency.
 
@@ -139,11 +161,14 @@ class Audio:
             channels:     1 or 2.
             sample_width: bytes per sample (default 2 = s16le).
             preempt:      cancel any in-flight playback first.
+            voice:        this is the robot's own speech; the guard doesn't apply.
 
         Raises:
             PlaybackBusyError: if playback is active and ``preempt=False``.
         """
         async with self._play_lock:
+            if not voice:
+                self.check_free()
             if self.is_playing:
                 if not preempt:
                     raise PlaybackBusyError("another clip is currently playing")
@@ -242,22 +267,53 @@ class Audio:
             "frame_samples": cfg.get("output_frame_samples"),
         }
 
-    async def start_capture(self, queue_maxsize: int = 256) -> asyncio.Queue[bytes]:
+    @property
+    def is_listening(self) -> bool:
+        """A voice turn's own capture is open."""
+        return self._capture_queue is not None and self._capture_is_voice
+
+    def stream_rate(self) -> int | None:
+        rate = self.capture_format().get("samplerate")
+        return rate if isinstance(rate, int) else None
+
+    def retune(self, **changes) -> dict:
+        """``audio.capture.tune``: refused while the robot listens, since a
+        change in the middle of a question would garble it."""
+        if self.is_listening:
+            raise PeripheralBusyError(BUSY_MESSAGE)
+        return self._backend.retune_capture(**changes)
+
+    async def start_capture(
+        self, queue_maxsize: int = 256, *, voice_rate: int | None = None
+    ) -> asyncio.Queue[bytes]:
         """Begin streaming captured audio into a queue for a subscriber to drain.
 
         Returns the queue. Callers ``await queue.get()`` for successive frames
         until they call :meth:`stop_capture` (or disconnect, at which point
         the server layer calls stop_capture on their behalf).
 
+        ``voice_rate`` marks a voice turn's own capture: it ends any session
+        that was running, records at that rate and puts the earlier rate back
+        when it stops.
+
         Raises:
             CaptureBusyError: if a session is already active.
         """
         async with self._capture_lock:
-            if self._capture_queue is not None:
-                raise CaptureBusyError("capture session already active")
+            if voice_rate is None:
+                self.check_free()
+                if self._capture_queue is not None:
+                    raise CaptureBusyError("capture session already active")
+            else:
+                await self._stop_capture_locked()
+                before = self.stream_rate()
+                if before is not None and before != voice_rate:
+                    self._backend.retune_capture(stream_rate=voice_rate)
+                    self._restore_rate = before
 
             queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=queue_maxsize)
             self._capture_queue = queue
+            self._capture_is_voice = voice_rate is not None
             self._capture_loop = asyncio.get_running_loop()
 
             def _on_frame(frame: bytes) -> None:
@@ -271,7 +327,13 @@ class Audio:
                 except asyncio.QueueFull:
                     log.warning("capture queue full; dropping %d-byte frame", len(frame))
 
-            await self._backend.start_capture(_on_frame)
+            try:
+                await self._backend.start_capture(_on_frame)
+            except BaseException:
+                self._capture_queue = None
+                self._capture_is_voice = False
+                self._put_rate_back()
+                raise
             await self._bus.publish(
                 Event(
                     topic="audio.capture.started",
@@ -281,21 +343,40 @@ class Audio:
             )
             return queue
 
-    async def stop_capture(self) -> None:
-        """End the current capture session. Idempotent."""
+    async def stop_capture(self, queue: asyncio.Queue[bytes] | None = None) -> None:
+        """End the current capture session. Idempotent.
+
+        With ``queue`` (what :meth:`start_capture` returned), only that session:
+        one that a voice turn took over must not end the voice turn's own.
+        """
         async with self._capture_lock:
-            if self._capture_queue is None:
+            if queue is not None and self._capture_queue is not queue:
                 return
-            await self._backend.stop_capture()
-            # Wake any consumer blocked on queue.get() by putting a sentinel.
-            # b"" is our end-of-stream marker; the /audio/in handler treats it
-            # as "close the WebSocket cleanly".
+            await self._stop_capture_locked()
+
+    async def _stop_capture_locked(self) -> None:
+        if self._capture_queue is None:
+            return
+        await self._backend.stop_capture()
+        # Wake any consumer blocked on queue.get() by putting a sentinel.
+        # b"" is our end-of-stream marker; the /audio/in handler treats it
+        # as "close the WebSocket cleanly".
+        try:
+            self._capture_queue.put_nowait(b"")
+        except asyncio.QueueFull:
+            pass
+        self._capture_queue = None
+        self._capture_is_voice = False
+        self._capture_loop = None
+        self._put_rate_back()
+        await self._bus.publish(
+            Event(topic="audio.capture.stopped", source="host", data={})
+        )
+
+    def _put_rate_back(self) -> None:
+        rate, self._restore_rate = self._restore_rate, None
+        if rate is not None:
             try:
-                self._capture_queue.put_nowait(b"")
-            except asyncio.QueueFull:
-                pass
-            self._capture_queue = None
-            self._capture_loop = None
-            await self._bus.publish(
-                Event(topic="audio.capture.stopped", source="host", data={})
-            )
+                self._backend.retune_capture(stream_rate=rate)
+            except Exception:
+                log.exception("could not put the capture rate back to %d Hz", rate)

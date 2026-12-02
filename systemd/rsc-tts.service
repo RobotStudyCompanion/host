@@ -1,0 +1,30 @@
+[Unit]
+# Text to speech: the official wyoming-piper with Piper and the Amy voice. Both
+# are programs of their own, in their own Python environment (piper-tts is
+# GPL-3.0; nothing of it is imported into rsc-host).
+#
+# No After=/Requires= on rsc-host: either may start first.
+Description=RSC text to speech (Wyoming)
+After=basic.target
+
+[Service]
+Type=simple
+User=rsc
+WorkingDirectory=/opt/rsc-voice
+# Wyoming has no password, so this listens on this machine only.
+ExecStart=/opt/rsc-voice/piper-env/bin/python -m wyoming_piper \
+    --voice en_US-amy-medium \
+    --length-scale 0.99 \
+    --data-dir /opt/rsc-voice/voices \
+    --uri tcp://127.0.0.1:10200
+Environment=PYTHONUNBUFFERED=1
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

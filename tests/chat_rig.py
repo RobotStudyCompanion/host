@@ -14,14 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from rsc_host.chat import ChatServices, start_services
-from rsc_host.config import ChatSettings
+from rsc_host.config import ChatSettings, VoiceSettings
 from rsc_host.dispatch import Dispatcher
 from rsc_host.events import EventBus
 from rsc_host.protocol import Ack, Cmd, Event
 from rsc_host.state import StateStore
+from rsc_host.voice import VoiceIO
 from tests.fake_ollama import FakeOllama
 
 MODEL = "qwen3:1.7b"
+
+#: Nothing listens on port 9, so a test never finds a real service by chance.
+NO_SPEECH_SERVICES = VoiceSettings(stt_uri="tcp://127.0.0.1:9", tts_uri="tcp://127.0.0.1:9")
 
 
 class Rig:
@@ -35,6 +39,8 @@ class Rig:
         state: StateStore | None = None,
         dispatcher: Dispatcher | None = None,
         bus: EventBus | None = None,
+        voice_settings: VoiceSettings | None = None,
+        voice_io: VoiceIO | None = None,
     ) -> None:
         self.directory = directory
         self.fake = fake
@@ -43,6 +49,8 @@ class Rig:
         self.state = state or StateStore(directory)
         self.dispatcher = dispatcher or Dispatcher()
         self.bus = bus or EventBus()
+        self.voice_settings = voice_settings or NO_SPEECH_SERVICES
+        self.voice_io = voice_io
         self.events: list[Event] = []
         self._new = asyncio.Event()
         self._collector: asyncio.Task[None] | None = None
@@ -66,6 +74,8 @@ class Rig:
             self.dispatcher, self.bus, self.state,
             chat_settings=ChatSettings(ollama_url=self.url, model=MODEL),
             startup_count=self.startup_count,
+            voice_settings=self.voice_settings,
+            voice_io=self.voice_io,
         )
         if wait_ready:
             await self.until(lambda: self.chat.llm_ready, 5.0)

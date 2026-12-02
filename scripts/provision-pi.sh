@@ -9,7 +9,7 @@
 #   bash scripts/provision-pi.sh
 #   bash scripts/provision-pi.sh --unattended --hostname shiny
 #   bash scripts/provision-pi.sh --dry-run
-#   bash scripts/provision-pi.sh --no-ollama --no-syncthing
+#   bash scripts/provision-pi.sh --no-ollama --no-voice --no-syncthing
 #   bash scripts/provision-pi.sh --help
 #
 # Idempotent. Safe to re-run after a reboot or a partial failure.
@@ -30,6 +30,7 @@ UNATTENDED=false
 DRY_RUN=false
 SKIP_APT=false
 WITH_OLLAMA=true
+WITH_VOICE=true
 WITH_SYNCTHING=true
 WANT_HOSTNAME=""
 WANT_TZ=""
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run)       DRY_RUN=true ;;
         --skip-apt)      SKIP_APT=true ;;
         --no-ollama)     WITH_OLLAMA=false ;;
+        --no-voice)      WITH_VOICE=false ;;
         --no-syncthing)  WITH_SYNCTHING=false ;;
         --no-install)    RUN_INSTALL=false ;;
         --hostname)      WANT_HOSTNAME="$2"; shift ;;
@@ -405,6 +407,99 @@ EOF
             sudo systemctl daemon-reload
             ok "rsc-host will ask for ${OLLAMA_MODEL} (${MODEL_DROPIN_DIR}/model.conf)"
         fi
+    fi
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
+step "Voice — speech to text and text to speech"
+# ════════════════════════════════════════════════════════════════════════════
+#
+# Two services beside rsc-host, both on 127.0.0.1 only (Wyoming has no password):
+#   rsc-stt  our Wyoming server + whisper.cpp   port 10300 (whisper-server 10301)
+#   rsc-tts  wyoming-piper + the Amy voice      port 10200
+# Models and voices are downloaded here, never while the robot is in use.
+
+# The versions, filled in from the robot once measured there (V23). While one is
+# empty, nothing is installed: two robots must not end up with different ones.
+WHISPER_CPP_VERSION=""      # whisper.cpp's git tag
+WYOMING_PIPER_VERSION=""    # from pip
+PIPER_TTS_VERSION=""        # from pip
+PIPER_VOICES_VERSION=""     # commit of huggingface.co/rhasspy/piper-voices
+
+WHISPER_MODEL="tiny.en"     # also in systemd/rsc-stt.service
+PIPER_VOICE="en_US-amy-medium"
+VOICE_DIR="/opt/rsc-voice"
+# The host's Python, which also runs our speech-to-text server (install.sh's venv).
+VOICE_PYTHON="${RSC_VENV:-$HOME/rsc-env}/bin/python"
+
+VOICE_MISSING=""
+for pin in WHISPER_CPP_VERSION WYOMING_PIPER_VERSION PIPER_TTS_VERSION PIPER_VOICES_VERSION; do
+    [[ -z "${!pin}" ]] && VOICE_MISSING+=" $pin"
+done
+
+install_voice_unit() {
+    sed -e "s#^User=.*#User=${USER}#" \
+        -e "s#/home/rsc/rsc-env/bin/python#${VOICE_PYTHON}#" \
+        -e "s#/home/rsc/rsc-host#${REPO_DIR}#" \
+        "$REPO_DIR/systemd/$1" | sudo tee "/etc/systemd/system/$1" >/dev/null
+}
+
+if [[ "$WITH_VOICE" == false ]]; then
+    warn "Skipped (--no-voice)"
+elif [[ -n "$VOICE_MISSING" ]]; then
+    warn "Skipped: fill in the versions first, at the top of this section:${VOICE_MISSING}"
+elif [[ "$DRY_RUN" == true ]]; then
+    echo "  [dry-run] would install whisper.cpp ${WHISPER_CPP_VERSION} and wyoming-piper ${WYOMING_PIPER_VERSION} in ${VOICE_DIR}"
+else
+    if [[ "$SKIP_APT" == false ]]; then
+        sudo apt-get install -y git cmake build-essential python3-venv
+    fi
+    sudo mkdir -p "$VOICE_DIR/models" "$VOICE_DIR/voices"
+    sudo chown -R "$USER" "$VOICE_DIR"
+
+    # ---- whisper.cpp ---------------------------------------------------------
+    if [[ ! -d "$VOICE_DIR/whisper.cpp" ]]; then
+        git clone --depth 1 --branch "$WHISPER_CPP_VERSION" \
+            https://github.com/ggml-org/whisper.cpp "$VOICE_DIR/whisper.cpp"
+    fi
+    if [[ ! -x "$VOICE_DIR/whisper.cpp/build/bin/whisper-server" ]]; then
+        log "Building whisper.cpp — several minutes on a Pi 4…"
+        cmake -S "$VOICE_DIR/whisper.cpp" -B "$VOICE_DIR/whisper.cpp/build" \
+            -DCMAKE_BUILD_TYPE=Release
+        cmake --build "$VOICE_DIR/whisper.cpp/build" -j 4 --target whisper-server
+    fi
+    if [[ ! -s "$VOICE_DIR/models/ggml-${WHISPER_MODEL}.bin" ]]; then
+        (cd "$VOICE_DIR/whisper.cpp" \
+            && sh ./models/download-ggml-model.sh "$WHISPER_MODEL" "$VOICE_DIR/models")
+    fi
+
+    # ---- wyoming-piper, in its own environment (piper-tts is GPL-3.0) ---------
+    [[ -x "$VOICE_DIR/piper-env/bin/python" ]] || python3 -m venv "$VOICE_DIR/piper-env"
+    "$VOICE_DIR/piper-env/bin/pip" install --quiet \
+        "wyoming-piper==${WYOMING_PIPER_VERSION}" "piper-tts==${PIPER_TTS_VERSION}"
+    for ext in onnx onnx.json; do
+        FILE="$VOICE_DIR/voices/${PIPER_VOICE}.${ext}"
+        [[ -s "$FILE" ]] || curl -fL -o "$FILE" \
+            "https://huggingface.co/rhasspy/piper-voices/resolve/${PIPER_VOICES_VERSION}/en/en_US/amy/medium/${PIPER_VOICE}.${ext}"
+    done
+
+    # ---- the services --------------------------------------------------------
+    install_voice_unit rsc-stt.service
+    install_voice_unit rsc-tts.service
+    sudo mkdir -p /etc/systemd/system/rsc-stt.service.d
+    printf '[Service]\nEnvironment=WHISPER_CPP_VERSION=%s\n' "$WHISPER_CPP_VERSION" \
+        | sudo tee /etc/systemd/system/rsc-stt.service.d/version.conf >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now rsc-tts
+    sudo systemctl restart rsc-tts
+    if [[ -x "$VOICE_PYTHON" ]] && "$VOICE_PYTHON" -c 'import wyoming' 2>/dev/null; then
+        sudo systemctl enable --now rsc-stt
+        sudo systemctl restart rsc-stt
+        ok "rsc-stt and rsc-tts installed"
+    else
+        # install.sh, which runs after this script, installs the host's Python.
+        sudo systemctl enable rsc-stt
+        warn "rsc-stt starts once install.sh has run: sudo systemctl start rsc-stt"
     fi
 fi
 

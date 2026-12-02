@@ -16,7 +16,8 @@ turn            first 8 characters of the turn id (the key into the chat
 participant     the code when the turn started, or "—"
 source          ``console`` (``voice``, ``routine`` later)
 waiting         the waiting condition (on/off) when the turn started
-submit→1st      seconds from the question reaching the host to the first token
+submit→1st      seconds from submit to the first token. Submit is the question
+                reaching the host; for a spoken one, the user's last sound
 1st→end         seconds from the first token to the end of generation
 tok/s ollama    ``eval_count / eval_duration`` from Ollama's last line
 tok/s host      the host's own count of pieces over its own stream time, which
@@ -25,23 +26,35 @@ prompt tok      ``prompt_eval_count``: tokens Ollama read (CH7: check on the
                 robot whether this is the whole prompt or only the new part)
 prompt s        ``prompt_eval_duration``: seconds reading the prompt
 load s          ``load_duration``: seconds loading the model
-submit→end      seconds from the question to the end of the turn
+submit→end      seconds from submit to the end of the turn (after the robot's last
+                sound, when the answer is spoken)
 outcome         done / stopped / failed
 reason          why it stopped or failed, or "—"; "(capped)" when truncated
 lag ms          worst event-loop lag during the turn
 temp °C         highest CPU temperature sampled during the turn
 cpu %           highest CPU use sampled during the turn
 throttled       any non-zero ``vcgencmd get_throttled`` value seen, else 0x0
-stt s / tts s   speech to text and text to speech: "—" until voice (step 6)
+spoken          whether the answer was to be read aloud; if not, why (muted,
+                not_requested)
+talk→text       seconds from the user's last sound to the text (spoken questions)
+text→1st        seconds from the text to the first token (spoken questions)
+1st→sound       seconds from the first token to the robot's first sound
+sound→last      seconds from the robot's first sound to its last
+submit→talked   seconds from submit to the robot's last sound: the total the
+                latency whiteboard asks for
+stt s           seconds speech to text took
+tts s           seconds text to speech took, over all sentences
 ==============  ==============================================================
+
+A turn that was not spoken, or not asked by voice, has "—" in the columns that
+don't apply. A spoken answer that failed or was stopped before its first sound
+has no sound columns.
 
 Samples come once a second, so a turn shorter than that may fall between two;
 "during the turn" therefore includes the sample just before it starts and just
 after it ends (up to 1 s either side).
 
-The total the latency whiteboard asks for, submit → the robot finished
-talking, is ``submit→end`` for typed turns until voice adds speech. Network
-time from the console to the robot is not included.
+Network time from the console to the robot is not included.
 """
 from __future__ import annotations
 
@@ -61,8 +74,21 @@ COLUMNS = [
     "submit→1st", "1st→end", "tok/s ollama", "tok/s host",
     "prompt tok", "prompt s", "load s", "submit→end",
     "outcome", "reason", "lag ms", "temp °C", "cpu %", "throttled",
+    "spoken", "talk→text", "text→1st", "1st→sound", "sound→last", "submit→talked",
     "stt s", "tts s",
 ]
+
+#: A turn's lines, by service and event; the ones with the same event name in
+#: two services need both.
+_LISTEN_STT = {
+    ("listen", "user_speech_end"): "user_speech_end",
+    ("stt", "start"): "stt_start",
+    ("stt", "end"): "stt_end",
+}
+_ONCE = {
+    "turn_start", "llm_request", "llm_first_token", "llm_end", "turn_end",
+    "robot_speech_start", "robot_speech_end",
+}
 
 
 def _files(paths: Iterable[str]) -> list[Path]:
@@ -115,6 +141,7 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     turns: dict[tuple[Any, str], dict[str, dict]] = {}
     order: list[tuple[Any, str]] = []
     samples: dict[Any, list[dict]] = {}
+    synth: dict[tuple[Any, str], list[Any]] = {}
     for line in lines:
         run = line.get("startup_count")
         event = line.get("event")
@@ -122,9 +149,13 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
             samples.setdefault(run, []).append(line)
             continue
         turn = line.get("turn")
-        if not turn or event not in (
-            "turn_start", "llm_request", "llm_first_token", "llm_end", "turn_end"
-        ):
+        if not turn:
+            continue
+        event = _LISTEN_STT.get((line.get("service"), event), event)
+        if event == "sentence":
+            synth.setdefault((run, turn), []).append(line.get("data", {}).get("synth_s"))
+            continue
+        if event not in _ONCE and event not in _LISTEN_STT.values():
             continue
         key = (run, turn)
         if key not in turns:
@@ -139,6 +170,10 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
         llm_end, end = t.get("llm_end"), t.get("turn_end")
         if start is None:
             continue  # the log began mid-turn
+        submit = t.get("user_speech_end", start)
+        text = t.get("stt_end")
+        sound, last = t.get("robot_speech_start"), t.get("robot_speech_end")
+        made = [s for s in synth.get(key, []) if isinstance(s, (int, float))]
         sd = start.get("data", {})
         ld = (llm_end or {}).get("data", {})
         ed = (end or {}).get("data", {})
@@ -175,22 +210,28 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
             "participant": start.get("participant") or DASH,
             "source": sd.get("source") or DASH,
             "waiting": _num(sd.get("waiting")),
-            "submit→1st": _num(_between(start, first)),
+            "submit→1st": _num(_between(submit, first)),
             "1st→end": _num(_between(first, llm_end) if first else None),
             "tok/s ollama": _num(ollama_rate, 1),
             "tok/s host": _num(host_rate, 1),
             "prompt tok": _num(ld.get("prompt_eval_count")),
             "prompt s": _num(_ns(ld.get("prompt_eval_duration"))),
             "load s": _num(_ns(ld.get("load_duration"))),
-            "submit→end": _num(_between(start, end)),
+            "submit→end": _num(_between(submit, end)),
             "outcome": ed.get("outcome") or DASH,
             "reason": reason,
             "lag ms": _num(ed.get("worst_lag_ms"), 1),
             "temp °C": _num(max(temps) if temps else None, 1),
             "cpu %": _num(max(cpus) if cpus else None, 1),
             "throttled": throttled or DASH,
-            "stt s": DASH,
-            "tts s": DASH,
+            "spoken": ed.get("not_spoken") or _num(ed.get("spoken")),
+            "talk→text": _num(_between(t.get("user_speech_end"), text)),
+            "text→1st": _num(_between(text, first)),
+            "1st→sound": _num(_between(first, sound)),
+            "sound→last": _num(_between(sound, last)),
+            "submit→talked": _num(_between(submit, last) if sound else None),
+            "stt s": _num(_between(t.get("stt_start"), text)),
+            "tts s": _num(float(sum(made)) if made else None),
         })
     return rows
 

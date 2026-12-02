@@ -133,6 +133,25 @@ Every request uses the same options (`think: false`, `keep_alive: -1`,
 `<state folder>/chats.db` and the research log in `<state folder>/logs/`.
 Without a writable state folder, chat doesn't start and `chat.status` says why.
 
+## Voice
+
+| Variable | Default | Notes |
+|---|---|---|
+| `RSC_HOST_STT_URI` | `tcp://127.0.0.1:10300` | Where speech to text (`rsc-stt`) listens, over Wyoming. `tcp://host:port` |
+| `RSC_HOST_TTS_URI` | `tcp://127.0.0.1:10200` | Where text to speech (`rsc-tts`) listens, over Wyoming. `tcp://host:port` |
+| `RSC_HOST_LISTEN_MAX_S` | `15` | Longest spoken question, in seconds (at least 1) |
+
+The model and the voice are set in each service, not here: switching an engine
+means running another Wyoming server on the same port. Wyoming has no password,
+so both services listen on `127.0.0.1` only.
+
+The daemon asks each service what it is when it starts and every 30 s after that,
+and asks speech to text again at every press. It waits at most 5 s to connect and
+30 s for an answer.
+
+A spoken question is recorded at 48 kHz whatever `RSC_HOST_AUDIO_STREAM_RATE` or
+`audio.capture.tune` says, and the earlier rate comes back afterwards.
+
 ## A minimal robot unit
 
 ```ini

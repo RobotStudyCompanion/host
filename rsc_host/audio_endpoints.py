@@ -33,7 +33,7 @@ import struct
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
-from rsc_host.errors import PeripheralUnavailableError
+from rsc_host.errors import PeripheralBusyError, PeripheralUnavailableError
 from rsc_host.peripherals.audio import Audio, CaptureBusyError
 
 log = logging.getLogger(__name__)
@@ -88,10 +88,22 @@ def _parse_wav_header(header: bytes) -> tuple[int, int, int, int]:
     return samplerate, channels, sample_width, data_offset
 
 
+async def _refused(ws: ServerConnection, audio: Audio) -> bool:
+    """V9: close a connection that wants the speaker during a voice turn."""
+    try:
+        audio.check_free()
+    except PeripheralBusyError as exc:
+        await ws.close(code=1013, reason=str(exc))
+        return True
+    return False
+
+
 def build_audio_out_handler(audio: Audio):
     """Return a path handler that streams incoming WAV bytes live to the sink."""
 
     async def handler(ws: ServerConnection) -> None:
+        if await _refused(ws, audio):
+            return
         # Accumulate incoming binary until we've enough to parse the WAV header,
         # then hand a live async iterator of PCM chunks to Audio.stream().
         header_buf = bytearray()
@@ -145,6 +157,9 @@ def build_audio_out_handler(audio: Audio):
                         continue
 
                     header_parsed = True
+                    # The robot may have started a voice turn since we connected.
+                    if await _refused(ws, audio):
+                        return
                     log.info(
                         "/audio/out: streaming %d Hz, %d ch, %d-byte samples",
                         sr, ch, sw,
@@ -205,6 +220,9 @@ def build_audio_in_handler(audio: Audio):
         except CaptureBusyError:
             await ws.close(code=1013, reason="capture busy")
             return
+        except PeripheralBusyError as exc:  # a voice turn (V9)
+            await ws.close(code=1013, reason=str(exc))
+            return
         except PeripheralUnavailableError as exc:
             log.warning("/audio/in: capture unavailable: %s", exc)
             await ws.close(code=1011, reason="capture unavailable")
@@ -255,7 +273,7 @@ def build_audio_in_handler(audio: Audio):
             # Whether the client left, the server ended the session, or an
             # exception fired — always tear the capture session down.
             try:
-                await audio.stop_capture()
+                await audio.stop_capture(queue)
             except Exception:
                 log.exception("/audio/in: stop_capture failed on exit")
 

@@ -9,6 +9,11 @@ duty. Modes:
 * ``breathe`` — asymmetric pulse (faster rise than fall) — subjectively nicer
                 than a plain sine for the arcade button's rest state
 
+Cues (V10): the robot's own signals, on top of whatever mode is set: steady on
+while it listens, three quick blinks for "nothing heard" and "busy". A cue
+publishes nothing and changes no mode. A mode set meanwhile is kept and shown
+once the cue ends (DT6).
+
 Events emitted:
 
 * ``button_led.state`` — ``{"mode": <name>, "duty": <float>}`` — after every mode change.
@@ -29,6 +34,9 @@ from rsc_host.protocol import Event
 log = logging.getLogger(__name__)
 
 _FRAME_PERIOD = 0.03  # ~33 Hz — smooth enough, gentle on the loop.
+
+BLINKS = 3
+BLINK_S = 0.1            # on, then off, for this long each
 
 
 # ---- Modes ----
@@ -94,6 +102,9 @@ class ButtonLed:
         self._bus = bus
         self._task: asyncio.Task[None] | None = None
         self._current_mode: str = "off"
+        self._current_params: dict[str, Any] = {}
+        self._cue = False
+        self._cue_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -115,18 +126,11 @@ class ButtonLed:
         check(params, LED_FIELDS)
 
         async with self._lock:
-            await self._cancel_task()
             self._current_mode = mode
-
-            if mode in _STEADY:
-                duty = _STEADY[mode](params)
-                await self._backend.set_duty(self._pin, duty)
-            else:
-                duty = 0.0
-                self._task = asyncio.create_task(
-                    _PATTERNS[mode](self._backend, self._pin, params),
-                    name=f"button-led-{mode}",
-                )
+            self._current_params = dict(params)
+            duty = _STEADY[mode](params) if mode in _STEADY else 0.0
+            if not self._cue:
+                await self._drive()
 
         await self._bus.publish(
             Event(
@@ -138,9 +142,70 @@ class ButtonLed:
 
     async def stop(self) -> None:
         async with self._lock:
+            await self._cancel_cue()
+            self._cue = False
             await self._cancel_task()
             await self._backend.set_duty(self._pin, 0.0)
             self._current_mode = "off"
+            self._current_params = {}
+
+    # ---- cues ----
+
+    async def cue_on(self) -> None:
+        """Steady on, until :meth:`cue_off`."""
+        async with self._lock:
+            await self._cancel_cue()
+            self._cue = True
+            await self._cancel_task()
+            await self._backend.set_duty(self._pin, 1.0)
+
+    async def cue_off(self) -> None:
+        """End a cue and show the set mode again. Safe without one."""
+        async with self._lock:
+            await self._cancel_cue()
+            if self._cue:
+                self._cue = False
+                await self._drive()
+
+    async def cue_blink(self) -> None:
+        """Start three quick blinks; they end by themselves."""
+        async with self._lock:
+            await self._cancel_cue()
+            self._cue = True
+            await self._cancel_task()
+            self._cue_task = asyncio.create_task(self._blink(), name="button-led-blink")
+
+    async def _blink(self) -> None:
+        for _ in range(BLINKS):
+            await self._backend.set_duty(self._pin, 1.0)
+            await asyncio.sleep(BLINK_S)
+            await self._backend.set_duty(self._pin, 0.0)
+            await asyncio.sleep(BLINK_S)
+        async with self._lock:
+            self._cue, self._cue_task = False, None
+            await self._drive()
+
+    async def _cancel_cue(self) -> None:
+        """Stop running blinks. Caller holds the lock."""
+        task, self._cue_task = self._cue_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _drive(self) -> None:
+        """Show the set mode. Caller holds the lock."""
+        await self._cancel_task()
+        mode, params = self._current_mode, self._current_params
+        if mode in _STEADY:
+            await self._backend.set_duty(self._pin, _STEADY[mode](params))
+        else:
+            self._task = asyncio.create_task(
+                _PATTERNS[mode](self._backend, self._pin, params),
+                name=f"button-led-{mode}",
+            )
 
     async def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():

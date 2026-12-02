@@ -18,6 +18,7 @@ dependencies = [
     "websockets>=13",
     "pydantic>=2.7",
     "numpy>=1.26",
+    "wyoming>=1.11,<2",   # the speech services' protocol (MIT, no dependencies)
 ]
 
 [project.optional-dependencies]

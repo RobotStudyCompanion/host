@@ -13,8 +13,9 @@ from typing import Any
 
 import websockets
 
-from rsc_host.config import ChatSettings, Config
+from rsc_host.config import ChatSettings, Config, VoiceSettings
 from tests.fake_ollama import FakeOllama
+from tests.fake_wyoming import FakeStt, FakeTts
 
 TOKEN = "chat-test-token"
 
@@ -70,11 +71,12 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
 
     monkeypatch.setenv("RSC_HOST_STATE_DIR", str(tmp_path))
     port = _free_port()
-    with FakeOllama() as fake:
+    with FakeOllama() as fake, FakeStt() as stt, FakeTts() as tts:
         config = Config(
             bind="127.0.0.1", port=port, token=TOKEN, backend="fake",
             tls_cert=None, tls_key=None, log_level="INFO", advertise=False,
             robot_name=None, chat=ChatSettings(ollama_url=fake.url),
+            voice=VoiceSettings(stt_uri=stt.uri, tts_uri=tts.uri),
         )
         stop = asyncio.Event()
         daemon = asyncio.get_running_loop().create_task(_run(config, shutdown=stop))
@@ -118,6 +120,22 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
                 assert exc.response.status_code == 401
             else:
                 raise AssertionError("a wrong token was let in")
+
+            # Step 6: _run wires the microphone, the guard and the audio stops.
+            assert "chat.listen" in status["verbs"] and "chat.listen.stop" in status["verbs"]
+            heard = (await client.cmd("chat.listen"))["result"]
+            await client.until(lambda: [
+                e for e in client.events if e["topic"] == "chat.listening"])
+            voice = (await client.cmd("chat.status"))["result"]
+            assert (voice["state"], voice["turn_id"]) == ("listening", heard["turn_id"])
+            assert voice["voice"]["stt"] == {"ready": True, "name": "fake-stt"}
+            ack = await client.cmd("audio.selftest", seconds=0.5)
+            assert (ack["code"], ack["message"]) == ("PERIPHERAL_BUSY", "The robot is answering")
+            assert (await client.cmd("audio.stop_play"))["ok"] is True
+            await client.until(lambda: [
+                e for e in client.events if e["topic"] == "chat.listen.done"])
+            assert [e["data"] for e in client.events if e["topic"] == "chat.listen.done"] == [
+                {"turn_id": heard["turn_id"], "outcome": "cancelled"}]
 
             # robot.stop_all stops the answer too: _run wires stop_answer.
             fake.mode = "stall"

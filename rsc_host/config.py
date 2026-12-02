@@ -78,6 +78,13 @@ Chat (step 3)
     RSC_HOST_CHAT_MODEL         The one chat model (default: qwen3:1.7b). Must
                                 already be pulled; the daemon never downloads it
 
+Voice (step 6)
+    RSC_HOST_STT_URI            Speech to text, over Wyoming
+                                (default: tcp://127.0.0.1:10300)
+    RSC_HOST_TTS_URI            Text to speech, over Wyoming
+                                (default: tcp://127.0.0.1:10200)
+    RSC_HOST_LISTEN_MAX_S       Longest spoken question, seconds (default: 15)
+
 CYD serial
     RSC_HOST_SERIAL_DEVICE      (default: /dev/serial0)
     RSC_HOST_SERIAL_BAUD        (default: 115200)
@@ -93,6 +100,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Literal
+from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +162,19 @@ def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
         return default
     if raw not in choices:
         raise ValueError(f"{name} must be one of {choices}, got {raw!r}")
+    return raw
+
+
+def _env_tcp(name: str, default: str) -> str:
+    """A ``tcp://host:port`` address."""
+    raw = _env_str(name, default)
+    try:
+        parts = urlparse(raw)
+        ok = parts.scheme == "tcp" and bool(parts.hostname) and parts.port is not None
+    except ValueError:  # a port that isn't a number, or out of range
+        ok = False
+    if not ok:
+        raise ValueError(f"{name} must be tcp://host:port, got {raw!r}")
     return raw
 
 
@@ -393,6 +414,24 @@ class ChatSettings:
         return cls(ollama_url=url, model=_env_str("RSC_HOST_CHAT_MODEL", "qwen3:1.7b"))
 
 
+@dataclass(frozen=True, slots=True)
+class VoiceSettings:
+    """Where the two speech services listen. The engine, the model and the voice
+    are each service's own business, so switching one never touches the host."""
+
+    stt_uri: str = "tcp://127.0.0.1:10300"
+    tts_uri: str = "tcp://127.0.0.1:10200"
+    listen_max_s: float = 15.0
+
+    @classmethod
+    def from_env(cls) -> "VoiceSettings":
+        return cls(
+            stt_uri=_env_tcp("RSC_HOST_STT_URI", "tcp://127.0.0.1:10300"),
+            tts_uri=_env_tcp("RSC_HOST_TTS_URI", "tcp://127.0.0.1:10200"),
+            listen_max_s=_env_float("RSC_HOST_LISTEN_MAX_S", 15.0, minimum=1.0),
+        )
+
+
 # -----------------------------------------------------------------------------
 # Top-level config
 # -----------------------------------------------------------------------------
@@ -416,6 +455,7 @@ class Config:
     ring: RingSettings = field(default_factory=RingSettings)
     serial: SerialSettings = field(default_factory=SerialSettings)
     chat: ChatSettings = field(default_factory=ChatSettings)
+    voice: VoiceSettings = field(default_factory=VoiceSettings)
 
     @property
     def tls_enabled(self) -> bool:
@@ -489,5 +529,6 @@ def load_from_env() -> Config:
         ring=RingSettings.from_env(),
         serial=SerialSettings.from_env(),
         chat=ChatSettings.from_env(),
+        voice=VoiceSettings.from_env(),
     )
     return config
