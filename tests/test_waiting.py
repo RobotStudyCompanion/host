@@ -377,14 +377,30 @@ async def test_the_signal_comes_first_and_again_after_excited(robot) -> None:
 
 
 async def test_the_pulse_comes_back_after_the_rainbow(robot) -> None:
+    """Only the pulse: THINKING is still on the screen (S7-50)."""
     await robot.waiting_on()
     robot.only("rainbow")
     await robot.wait_for_answer()
-    await robot.rig.until(lambda: len(robot.rig.of("ring.mode")) >= 3)
+    # A second rainbow: whatever was sent after the first one is there by now.
+    await robot.rig.until(lambda: len(robot.rig.of("ring.mode")) >= 4)
     await robot.rig.ok("chat.stop")
+    assert robot.serial() == ["show:THINKING", "show:off"]
     modes = robot.rig.of("ring.mode")
     assert modes[1] == {"mode": "rainbow", "params": {"period_ms": 2500}}
     assert modes[2] == {"mode": "pulse", "params": BLUE}
+
+
+@pytest.mark.parametrize("action", ["flippers", "wave"])
+async def test_a_flipper_action_sends_the_signal_only_once(robot, action) -> None:
+    await robot.waiting_on(measure=True)
+    robot.only(action)
+    await robot.wait_for_answer()
+    while len(await robot.actions()) < 2:
+        await asyncio.sleep(0.01)
+    modes = robot.rig.of("ring.mode")
+    await robot.rig.ok("chat.stop")
+    assert robot.serial() == ["show:THINKING", "show:off"]
+    assert modes == [{"mode": "pulse", "params": BLUE}]
 
 
 async def test_real_times_between_actions(robot) -> None:

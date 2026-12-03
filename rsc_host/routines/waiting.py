@@ -80,6 +80,8 @@ LOCKS = frozenset({
 
 ACTIONS = ("excited", "flippers", "rainbow", "wave")
 FLIPPER_ACTIONS = frozenset({"flippers", "wave"})
+FACE_ACTIONS = frozenset({"excited"})                  # change the face
+RING_ACTIONS = frozenset({"excited", "rainbow"})       # change the ring
 
 
 class Pool:
@@ -194,6 +196,14 @@ class Waiting:
         await self._show(SIGNAL_FACE)
         await self._light("pulse", SIGNAL_RING)
 
+    async def _signal_again(self, action: str) -> None:
+        """Put back only what the action changed (S7-50): THINKING sent once more
+        would restart its movement on the screen."""
+        if action in FACE_ACTIONS:
+            await self._show(SIGNAL_FACE)
+        if action in RING_ACTIONS:
+            await self._light("pulse", SIGNAL_RING)
+
     async def _one_action(self, run: Run) -> None:
         """Run the next action that can. One that can't is logged as skipped."""
         skipped: set[str] = set()
@@ -225,8 +235,7 @@ class Waiting:
                 await self.stop_moving()
                 return
             self._ran(run, name, "done")
-            if name not in FLIPPER_ACTIONS:
-                await self._signal()
+            await self._signal_again(name)
             return
 
     def _ran(self, run: Run, name: str, how: str) -> None:
