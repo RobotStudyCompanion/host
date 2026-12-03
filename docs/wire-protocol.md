@@ -203,7 +203,8 @@ answering for it.
 
 When an owner closes, the daemon stops only what that connection still owns.
 A connection that owns nothing, such as one that only watches events, changes
-nothing by closing. The stop runs as an ordinary command, so other clients see
+nothing by closing. (The connection that started the [welcome](#the-welcome)
+cancels it by closing.) The stop runs as an ordinary command, so other clients see
 the usual `flipper.<id>.state` event. Holds publish no event, on disconnect or
 otherwise.
 
@@ -324,7 +325,7 @@ overrides any of these.
 
 The host itself also sends `show:<FACE>` and `show:off` (a face for a while, not
 saved; the screen goes back by itself). Only the [waiting routine](#the-waiting-routine)
-uses them; no verb does. `show:off` is also sent at start-up. The face `THINKING`
+and the [welcome](#the-welcome) use them; no verb does. `show:off` is also sent at start-up. The face `THINKING`
 exists only this way: `cyd.mood` refuses it.
 
 All return `PERIPHERAL_UNAVAILABLE` without `pyserial-asyncio` or a panel.
@@ -369,6 +370,11 @@ work as always, except `audio.selftest`, which is refused for the whole answer. 
 the robot's speech, begins is stopped. While the robot listens it records at
 48 kHz (the earlier rate comes back afterwards), and `audio.capture.tune` is
 refused as busy. See [voice](#voice).
+
+**In the state `welcome`** the same requests are refused, with `The robot is
+welcoming a new user`. `audio.stop_play` silences only the line being spoken: its
+text stays, and the [welcome](#the-welcome) goes on with the next line.
+`audio.capture.stop` has nothing to stop: the microphone is closed.
 
 ### Audio, capture chain
 
@@ -441,7 +447,7 @@ through its usual stop path, so each publishes its usual event:
 
 | Name in `stopped` | What stops | Same as | Event |
 |---|---|---|---|
-| `routine` | The [waiting routine](#the-waiting-routine). It is stopped first | none | `routine.done` with `outcome: "stopped"`, reason `stopped_by_user` |
+| `routine` | The [waiting routine](#the-waiting-routine) or the [welcome](#the-welcome). It is stopped first | none | `routine.done` with `outcome: "stopped"` (the welcome: `"cancelled"`), reason `stopped_by_user` |
 | `flippers` | Every flipper, ramps included | `flipper.stop_all` | `flipper.<id>.state` |
 | `holds` | Every servo hold | `servo.hold.stop` without `id` | none (holds publish no event) |
 | `chat` | A running answer | `chat.stop` | `chat.done` with `outcome: "stopped"`, reason `stopped_by_user` |
@@ -504,6 +510,90 @@ once (dark, then full) if an answer started. That flash publishes no
 
 The answer goes on after `failed` and `timeout`. `routine.done` always comes before
 `robot.state` `idle`.
+
+### The welcome
+
+The robot says hello, explains itself, invites a first question, asks to be made
+to smile, and finishes. A console offers it while `onboarding` in
+[settings](#settings) is on. On means "not welcomed yet".
+
+| Verb | Args | Result |
+|---|---|---|
+| `routine.run` | `{"routine": "onboarding"}` | `{"run_id", "conversation_id"}`, once its chat exists |
+| `routine.skip` |, | `{"skipped": true}` |
+| `routine.status` |, | As for the waiting routine, plus `step`, `of` and `conversation_id` while the welcome runs |
+
+**`routine.run`** starts it, in a new chat called "Welcome", which becomes the
+current chat. Refused:
+
+| Why | Code | Message |
+|---|---|---|
+| The robot isn't idle | `PERIPHERAL_BUSY` | `The robot is answering` |
+| The welcome is already running | `PERIPHERAL_BUSY` | `The robot is welcoming a new user` |
+| A power-off or reboot is on its way | `PERIPHERAL_BUSY` | `The robot is shutting down` |
+| Chat storage is missing or full | `PERIPHERAL_UNAVAILABLE` | The reason, as for `chat.send` |
+
+**The connection that sent `routine.run` owns the welcome.** When it ends, the
+welcome is cancelled. Send it over the socket that stays open, not over the one
+for stops.
+
+**`routine.skip`** ends the welcome, only from that connection; any other is
+refused (`PERIPHERAL_BUSY`, `The robot is welcoming a new user`). With no welcome
+running it only turns `onboarding` off, from any connection.
+
+| Step | What happens | Ends |
+|---|---|---|
+| 1 | A line, the face HAPPY, a wave | After the line and the wave |
+| 2 | Five lines, the ring red then green, both flippers | After the last movement |
+| 3 | A line, then one question may be asked | When its answer has ended, however it ended; or 3 min without a question |
+| 4 | The face SAD, a line | When a console sends `cyd.mood` `HAPPY`; or 2 min after the line |
+| 5 | A line and a wave | After both |
+
+Each step publishes `routine.step`, and each line `chat.said`. A line's text comes
+just before the robot says it. The movement starts with the line's first sound.
+With the speaker muted or text to speech down, the text stays for as long as it
+takes to read (1 s plus 0.06 s per character), and the movement starts at once.
+The lines publish no `robot_speech.*` events.
+
+**Questions** are accepted only in the Welcome chat and only in step 3, one of
+them. `chat.send` and `chat.listen` in any other chat, in a new chat, or in
+another step get `PERIPHERAL_BUSY`, `The robot is welcoming a new user`. The
+robot's button asks in the Welcome chat. A question that isn't saved (cancelled,
+nothing heard) doesn't count: the welcome goes on waiting. If someone is speaking
+when the 3 min are over, it waits for them. The waiting routine doesn't run
+during this answer.
+
+**Locked commands** are the waiting routine's, refused with `The robot is welcoming
+a new user`. In step 4 `cyd.mood` and `cyd.mood_cycle` are free. `locks` in
+`routine.step` is the list for that step.
+
+Only `cyd.mood` `HAPPY` from a client counts as a smile, never a face the screen
+shows by itself. That face stays. In every other case the screen shows its own
+face again.
+
+If someone turns, holds or stops a flipper, the welcome leaves the flippers alone
+from then on and goes on without them.
+
+| `outcome` | `reason` | When | `onboarding` afterwards |
+|---|---|---|---|
+| `done` | none | Step 5 is over | off |
+| `skipped` | none | `routine.skip` | off |
+| `cancelled` | `console_closed` | The connection that started it ended | as it was |
+| `cancelled` | `stopped_by_user` | `robot.stop_all`, or a button press held for 1 s while the state is `welcome` | as it was |
+| `cancelled` | `deleted` | The Welcome chat was deleted while the welcome ran (`chat.delete`, `chat.delete_all`) | as it was |
+| `cancelled` | `restart` | Power-off, reboot, or the host stopping | as it was |
+| `failed` | `error` | The welcome itself broke | as it was |
+| `failed` | `timeout` | 15 min passed | as it was |
+
+A step 3 answer that is running is stopped too, reason `stopped_by_user`, by
+`routine.skip`, `robot.stop_all` and the connection ending. `chat.stop` and a held
+button press stop only the answer: the welcome goes on with step 4. While the
+robot listens in step 3, a held press cancels only that question.
+
+At the end the robot is silent, the flippers are stopped, and the ring and the
+face are as before. The Welcome chat stays and is an ordinary chat: deleting it
+later changes nothing. `routine.done` comes before `robot.state` `idle`, except
+when a step 3 answer goes on.
 
 ### System
 
@@ -621,8 +711,8 @@ the text written so far is kept.
 |---|---|
 | `available` | `false` when chat couldn't start, such as with no writable state folder. `reason` then says why, and every other chat verb but `chat.status` and `llm.status` is `PERIPHERAL_UNAVAILABLE` |
 | `reason` | Only when `available` is `false` |
-| `state` | The robot's state, as in `robot.state`: `idle`, `listening`, `transcribing`, `thinking` or `speaking` |
-| `turn_id`, `conversation_id` | The running turn and its chat, or `null` |
+| `state` | The robot's state, as in `robot.state`: `idle`, `listening`, `transcribing`, `thinking`, `speaking` or `welcome` |
+| `turn_id`, `conversation_id` | The running turn and its chat, or `null` (also in the state `welcome`) |
 | `active_id` | The robot's current chat, or `null`. See below |
 | `storage_ok` | `false` below 200 MB free; `chat.send` is then refused |
 | `free_mb` | Whole MB free on the state folder's disk, or `null` |
@@ -632,7 +722,8 @@ the text written so far is kept.
 | `pinned` | The current chat's pinned file, as in `chat.get`, or `null` (also with no current chat) |
 
 **The current chat** (`active_id`) is the chat the robot's own button adds
-to. It moves only when a turn is added to a chat. Opening a chat in
+to. It moves only when a turn is added to a chat, or when the
+[welcome](#the-welcome) starts its own chat. Opening a chat in
 a console never moves it. It is cleared (`chat.active` with `null`) when the
 current chat is deleted, by `chat.delete_all`, and when the participant code
 changes (`research.set`). It is not kept across a restart: after every start it
@@ -676,7 +767,7 @@ for scrolling up. `more` is `true` when older messages exist. An unknown `id` is
 |---|---|
 | `role` | `user` or `assistant` |
 | `status` | `done`, `streaming` (the answer being written now), `stopped`, `failed` |
-| `source` | `console`, or `voice` for a spoken question and its answer (`routine` comes later) |
+| `source` | `console`, `voice` for a spoken question and its answer, or `routine` for a line of the [welcome](#the-welcome) (an `assistant` message with no question; the model never reads it) |
 | `truncated` | `true` when the 200-token cap ended the answer |
 | `reason` | For `stopped` and `failed`, as in `chat.done`; otherwise `null` |
 | `files` | The question's files, in the order they were attached; `[]` for answers. See [files in chats](#files-in-chats) |
@@ -761,6 +852,8 @@ answers it aloud, sentence by sentence. A press of its button and a console's
 - The first trigger, the button or a console, fixes the chat. From a console:
   the chat in `conversation_id`, or a new chat without one. From the button: the
   current chat, or a new one after an hour without a turn or after a restart.
+  During the [welcome](#the-welcome) it is the Welcome chat, and the hour starts
+  again when the welcome ends.
 - **A second trigger while the robot listens ends the question**, from anywhere:
   `chat.listen` again (it answers with the running turn's ids), `chat.listen.stop`,
   or the button.
@@ -794,6 +887,7 @@ and isn't the turn that listens. To throw the question away, use `chat.stop`.
 | `idle` | starts listening | the same |
 | `listening` | ends the question | cancels it: no question is saved |
 | `transcribing`, `thinking`, `speaking` | nothing; the button light blinks three times | stops the answer, as `chat.stop` |
+| `welcome` | nothing; the button light blinks three times | cancels the [welcome](#the-welcome) |
 
 A held press acts after 1 s, with the button still down; a short one when it is
 released. Listening starts at the press itself.
@@ -880,8 +974,9 @@ robot itself use the same.
 `system_prompt` is at most 2,000 characters. An empty (or only whitespace)
 prompt means "use the default", and `settings.get` then returns `""` with the
 default in `default_system_prompt`. A changed prompt applies from the next
-question. `onboarding` (default `true`) is only stored for now; the welcome
-routine reads it later. `speak_typed` (default `false`): answers to typed
+question. `onboarding` (default `true`) means the [welcome](#the-welcome) should be
+offered. The end of the welcome and `routine.skip` turn it off; a new participant
+code turns it on. `speak_typed` (default `false`): answers to typed
 questions are read aloud too. Every change publishes `settings.changed`.
 
 ### Research mode
@@ -922,6 +1017,10 @@ Any change publishes `research.changed`.
   the last one's chat. Setting the same code again changes nothing.
 - A turn reads `measure` and the participant once, when it starts, and logs to
   its end even if they change meanwhile.
+- **During the [welcome](#the-welcome) a `participant` is refused** with
+  `PERIPHERAL_BUSY` (`Wait until the welcome has ended.`).
+- **A new participant code turns `onboarding` on** ([settings](#settings)).
+  Clearing the code, or setting the same one again, doesn't.
 - Changing the participant code also starts the waiting routine's shuffled actions
   afresh.
 
@@ -952,6 +1051,13 @@ run_id}`, `action_start` `{action}`, `action_end` `{action, how}` (`done` or `cu
 ran). The actions are `excited`, `flippers`, `rainbow` and `wave`. An action that
 breaks after `action_start` gets `action_skipped` instead of `action_end` and isn't
 counted.
+
+Lines about the welcome, while measuring (the switch is read once, when it starts):
+`routine` `start` `{routine, run_id}`, `step` `{step}`, `smile` `{seconds}` (from
+SAD being shown) or `{timeout: true}`, `skipped` `{step}` (0 when no welcome was
+running), `cancelled` `{step, why}` and `end` `{outcome, reason}`. Its question's
+`turn_start` has `onboarding: true`; `scripts/timing_report.py` leaves that turn
+out and says how many it left out.
 
 **The export.** `/files/download` with `{"export": true}` sends one zip of
 everything on the robot, only while `measure` or `waiting` is on (otherwise
@@ -989,8 +1095,10 @@ everything on the robot, only while `measure` or `waiting` is on (otherwise
 | `robot_speech.done` | `{"turn_id", "outcome", "reason"?}` |
 | `chat.file.deleted` | `{"id", "conversation_id", "message_id"}` |
 | `robot.state` | `{"state", "turn_id"?}` |
-| `routine.started` | `{"run_id", "routine": "waiting", "turn_id", "locks": [...]}` |
-| `routine.done` | `{"run_id", "routine", "turn_id", "outcome", "reason"?}` |
+| `routine.started` | `{"run_id", "routine", "turn_id", "locks": [...]}`; `routine` is `waiting` or `onboarding`. `turn_id` is `null` for the welcome |
+| `routine.step` | `{"run_id", "routine": "onboarding", "step": 1..5, "of": 5, "locks": [...]}` |
+| `routine.done` | `{"run_id", "routine", "turn_id", "outcome", "reason"?}`; `turn_id` is `null` for the welcome |
+| `chat.said` | `{"conversation_id", "turn_id", "text"}` |
 | `settings.changed` | Same as the `settings.get` result |
 | `research.changed` | Same as the `research.status` result |
 
@@ -1054,17 +1162,20 @@ are in `chat.get`'s `created_at` and in the research log.
 | `chat.updated` | The chat list changed | `{"conversation_id"}` when a question was saved (a new chat, or a new `last_at`) and again when its turn ended (`messages` changed); `{"conversation_id", "deleted": true}` after `chat.delete`; `{"deleted": true}` after `chat.delete_all`. Never per delta |
 | `chat.active` | The current chat moved or was cleared | `{"conversation_id": "…"}` or `{"conversation_id": null}` |
 | `chat.file.deleted` | `chat.file.delete` deleted a file | `{"id", "conversation_id", "message_id"}`; both `null` for a file never sent. The console marks it deleted and re-reads `pinned` |
+| `chat.said` | The robot said a line of the [welcome](#the-welcome), and it was saved | `conversation_id`, `turn_id` (each line has its own), `text`. No `chat.turn` or `chat.done` belongs to it; `chat.updated` follows |
 | `chat.listening` | The microphone opened | `turn_id`, `conversation_id` (`null`: a new chat), `by` (`button` or `console`) |
 | `chat.listen.done` | Recording and transcription are over | `turn_id`, `outcome`: `heard` (`chat.turn` follows at once), `nothing`, `cancelled` or `failed`; `reason` for `failed`: `stt_unavailable`, `capture_failed`, or, when the heard question couldn't be saved, `storage_full` or `error` |
 | `robot_speech.started` | The robot's first sound | `turn_id` |
 | `robot_speech.done` | The robot's last sound | `turn_id`, `outcome`: `done`, `stopped` or `failed`; `reason` for `failed`: `tts_unavailable` or `playback_failed` |
-| `robot.state` | The robot's state changed | `state`, and `turn_id` in every state but `idle` |
+| `robot.state` | The robot's state changed | `state`, and `turn_id` in every state but `idle` and `welcome` |
 
 Per typed turn the order is `chat.turn`, then `chat.active` if the current chat moved,
 then `chat.updated`, then `robot.state` `thinking`, then the deltas, then
 `chat.done`, `robot.state` `idle` and `chat.updated`.
 
-`robot.state` is `idle`, `listening`, `transcribing`, `thinking` or `speaking`.
+`robot.state` is `idle`, `listening`, `transcribing`, `thinking`, `speaking` or
+`welcome` (the robot talks in its [welcome](#the-welcome), all of it but step 3's
+question and answer; there is no turn, and `chat.stop` stops nothing).
 `speaking` runs from the first sound to the last, also while the model is still
 writing. "The robot is answering" (busy) means any state but `idle`. The turn's
 id is made when listening starts, so every event of a spoken turn carries the

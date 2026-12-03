@@ -10,19 +10,15 @@ left alone: flipper actions are skipped for the rest of that wait (S7-08).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from rsc_host.hal.base import ServoBackend
-from rsc_host.motion import MotionOwners
 from rsc_host.peripherals.button_led import ButtonLed
-from rsc_host.peripherals.cyd import CydBridge, curated_cyd_verbs
-from rsc_host.peripherals.flipper import Flipper
-from rsc_host.peripherals.ring import Ring
+from rsc_host.peripherals.cyd import curated_cyd_verbs
+from rsc_host.routines.body import ActionFailed, Body, FlipperStopped
 
 if TYPE_CHECKING:
     from rsc_host.peripherals.registry import Peripherals
@@ -124,21 +120,8 @@ class Pool:
         self._last = name
 
 
-class _ActionFailed(Exception):
-    """A part broke during an action. The rest of the routine goes on."""
-
-
-class _FlipperStopped(Exception):
-    """Someone stopped a flipper during a flipper action."""
-
-
 @dataclass
-class Waiting:
-    flippers: dict[str, Flipper]
-    servos: ServoBackend
-    motion: MotionOwners
-    ring: Ring
-    cyd: CydBridge
+class Waiting(Body):
     button_led: ButtonLed
 
     # Tests pass shorter times.
@@ -170,20 +153,13 @@ class Waiting:
             button_led=p.button_led, **times,
         )
 
-    def _new_run(self) -> None:
-        self._ring_before: tuple[str, dict[str, Any]] | None = None
-        self._face_shown = False
-        self._moved: set[str] = set()              # flippers it started
-        self._flippers_off: str | None = None      # why flipper actions are off
-        self._stopped = asyncio.Event()            # someone stopped a flipper
-
     # ---- the routine ----
 
     async def play(self, run: Run) -> None:
         loop = asyncio.get_running_loop()
         due = loop.time() + self.rng.uniform(*self.first_s)
         self._new_run()
-        self._ring_before = (self.ring.current_mode or "off", self.ring.current_params)
+        self._remember_ring()
         self._check_flippers()
         await self._signal()
         while True:
@@ -222,13 +198,13 @@ class Waiting:
             run.line("action_start", {"action": name})
             try:
                 await self._do[name]()
-            except _ActionFailed as exc:
+            except ActionFailed as exc:
                 log.warning("waiting routine: action %s failed: %s", name, exc)
                 skipped.add(name)
                 run.line("action_skipped", {"action": name, "why": "error"})
                 await self.stop_moving()
                 continue
-            except (asyncio.CancelledError, _FlipperStopped) as exc:
+            except (asyncio.CancelledError, FlipperStopped) as exc:
                 self._ran(run, name, "cut")
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -271,82 +247,8 @@ class Waiting:
         out_s, back_s = self.wave_s
         await self._move(*[(WAVE_OUT, out_s), (WAVE_BACK, back_s)] * WAVE_TIMES)
 
-    # ---- flippers ----
-
-    async def _move(self, *moves: tuple[dict[str, float], float]) -> None:
-        """Set the speeds, wait, set the next ones; then stop. The waits are
-        counted from the start, so the moves don't get longer."""
-        loop = asyncio.get_running_loop()
-        until = loop.time()
-        for speeds, seconds in moves:
-            for name, speed in speeds.items():
-                await self._drive(name, speed)
-            until += seconds
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stopped.wait(), until - loop.time())
-                raise _FlipperStopped
-        await self.stop_moving()
-        if self._moved:
-            raise _ActionFailed("a flipper did not stop")
-
-    async def _drive(self, name: str, speed: float) -> None:
-        if self._stopped.is_set():
-            raise _FlipperStopped
-        flipper = self.flippers[name]
-        self._moved.add(name)
-        try:
-            with self.motion.speed_set(flipper, speed):
-                await flipper.set_speed(speed)
-        except Exception as exc:
-            raise _ActionFailed(f"flipper {name}: {exc}") from exc
-
-    async def stop_moving(self) -> None:
-        for name in list(self._moved):
-            flipper = self.flippers[name]
-            try:
-                with self.motion.flipper_stopped(flipper):
-                    await flipper.stop()
-            except Exception:
-                log.exception("waiting routine: could not stop flipper %s", name)
-            else:
-                self._moved.discard(name)
-
-    def _check_flippers(self) -> None:
-        """S7-08: someone else's flipper is left alone, for the rest of the wait."""
-        if self._flippers_off is not None:
-            return
-        held = self.servos.holding()
-        for name, flipper in self.flippers.items():
-            if flipper.moving or name in held:
-                self._flippers_off = "flipper_moving"
-
-    def flipper_stopped(self) -> None:
-        if self._flippers_off is None:
-            self._flippers_off = "flipper_stopped"
-        self._stopped.set()
-
-    # ---- face and ring: a part that is missing is left out ----
-
-    async def _show(self, face: str) -> None:
-        self._face_shown = True
-        await self.cyd.show(face)
-
-    async def _light(self, mode: str, params: dict[str, Any]) -> None:
-        try:
-            await self.ring.set_mode(mode, params)
-        except Exception as exc:
-            log.warning("waiting routine: ring not changed: %s", exc)
-
     # ---- the end ----
 
     async def cue(self, run: Run) -> None:
         await self.button_led.cue_flash(CUE_DARK_S, CUE_FULL_S)
         run.line("cue")
-
-    async def restore(self) -> None:
-        if self._face_shown:
-            self._face_shown = False
-            await self.cyd.show_off()
-        before, self._ring_before = self._ring_before, None
-        if before is not None:
-            await self._light(*before)

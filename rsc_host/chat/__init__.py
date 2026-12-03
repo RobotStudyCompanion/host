@@ -19,15 +19,20 @@ from rsc_host.chat.llm import LlmClient
 from rsc_host.chat.service import SOURCE_CONSOLE, ChatService, register_chat_verbs
 from rsc_host.config import ChatSettings, VoiceSettings
 from rsc_host.dispatch import Dispatcher
+from rsc_host.errors import PeripheralBusyError
 from rsc_host.events import EventBus
+from rsc_host.motion import Owner
 from rsc_host.research import Research, register_research_verbs
 from rsc_host.robot_state import RobotState
-from rsc_host.routines import RoutineRunner, Waiting, register_routine_verbs
+from rsc_host.routines import Onboarding, RoutineRunner, Waiting, register_routine_verbs
 from rsc_host.settings import Settings, register_settings_verbs
 from rsc_host.state import StateStore
 from rsc_host.voice import Voice, VoiceIO
 
 log = logging.getLogger(__name__)
+
+#: A participant code during the welcome (S8-28).
+WAIT_FOR_WELCOME = "Wait until the welcome has ended."
 
 
 @dataclass
@@ -38,11 +43,17 @@ class ChatServices:
     chat: ChatService
     voice: Voice
     routines: RoutineRunner
+    onboarding: Onboarding | None = None
 
     async def stop_answer(self) -> bool:
         """``robot.stop_all``'s part: stop a running answer as ``chat.stop`` does.
         True if one was running."""
         return await self.chat.stop_turn("stopped_by_user", stopped_by=SOURCE_CONSOLE)
+
+    async def connection_closed(self, owner: Owner) -> None:
+        """A control connection ended: the welcome it started is cancelled."""
+        if self.onboarding is not None:
+            await self.onboarding.connection_closed(owner)
 
     async def stop(self) -> None:
         """The routine first (it puts the ring and the face back), chat (cuts
@@ -71,6 +82,7 @@ async def start_services(
     voice_settings: VoiceSettings | None = None,
     voice_io: VoiceIO | None = None,
     waiting: Waiting | None = None,
+    onboarding: Onboarding | None = None,
 ) -> ChatServices:
     settings = Settings(store, bus)
     research = Research(store, bus, startup_count)
@@ -79,7 +91,8 @@ async def start_services(
     voice.busy = lambda: robot.busy
     if voice_io is not None:
         robot.light = voice_io.button_led
-        voice_io.audio.guard = robot.voice_busy
+        voice_io.audio.guard = robot.audio_held
+        voice_io.audio.busy_message = robot.busy_message
         voice_io.audio.answering = lambda: robot.busy
     unavailable = None
     if not store.available or startup_count is None:
@@ -97,7 +110,10 @@ async def start_services(
         voice=voice,
         routines=routines,
         waiting=waiting,
+        onboarding=onboarding,
     )
+    if onboarding is not None:
+        onboarding.connect(chat, routines)
     robot.actions = chat
     research.header_info = chat.header_info
 
@@ -105,15 +121,22 @@ async def start_services(
         if waiting is not None:
             waiting.pool.reset()   # S7-06
         await chat.clear_active()
+        if research.participant is not None:   # S8-03: a new code, not a cleared one
+            await settings.change(onboarding=True)
+
+    def _check_participant() -> None:
+        if onboarding is not None and onboarding.running:
+            raise PeripheralBusyError(WAIT_FOR_WELCOME)
 
     register_settings_verbs(dispatcher, settings)
     register_research_verbs(
         dispatcher, research,
         is_busy=lambda: robot.busy,
         on_participant_change=_participant_changed,
+        check_participant=_check_participant,
     )
     register_chat_verbs(dispatcher, chat)
-    register_routine_verbs(dispatcher, routines)
+    register_routine_verbs(dispatcher, routines, onboarding)
     dispatcher.check = routines.check
 
     await research.start()
@@ -122,5 +145,5 @@ async def start_services(
     await voice.start()
     return ChatServices(
         settings=settings, research=research, robot=robot, chat=chat, voice=voice,
-        routines=routines,
+        routines=routines, onboarding=onboarding,
     )

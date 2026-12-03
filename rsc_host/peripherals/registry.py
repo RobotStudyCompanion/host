@@ -877,6 +877,9 @@ async def setup(
 
     @dispatcher.verb("audio.stop_play", args_model=_EmptyArgs)
     async def _audio_stop_play(_args: _EmptyArgs) -> dict:
+        # In the welcome only the line being spoken goes silent.
+        if peripherals.routines is not None and await peripherals.routines.silence():
+            return {}
         if not await _stop_voice():
             await audio.stop_play()
         return {}

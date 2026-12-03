@@ -40,7 +40,8 @@ listen     user_speech_start (none)
 listen     user_speech_end   (none): the user's last sound
 listen     end               how, audio_s, voiced_s
 stt        start / end       audio_s / characters, empty
-chat       turn_start        source, characters, conversation, new_chat, waiting
+chat       turn_start        source, characters, conversation, new_chat, waiting,
+                             onboarding (only true, and only in the welcome)
 llm        llm_request       messages, characters, estimated_tokens, window_turns
 llm        llm_first_token   (none)
 llm        llm_end           Ollama's timings, done_reason, the host's chunks
@@ -53,7 +54,12 @@ routine    action_start      action
 routine    action_end        action, how (done, cut)
 routine    action_skipped    action, why
 routine    cue               (none): the button light, as the answer starts
-routine    end               outcome, reason, actions (how many ran)
+routine    end               outcome, reason, actions (how many ran; not in the
+                             welcome)
+routine    step              step (the welcome, from here on)
+routine    smile             seconds (from SAD shown), or timeout
+routine    skipped           step (0: skipped before it started)
+routine    cancelled         step, why
 robot      state             every robot.state change
 robot      button            a press, with the state it arrived in
 system     sample            once a second while measuring
@@ -394,9 +400,10 @@ def _clock_synced() -> bool | None:
 
 class TurnLog:
     """A turn's view of the log: the switch and code as they were at its start
-    (S3-42), so it logs to its end even if measuring is switched off."""
+    (S3-42), so it logs to its end even if measuring is switched off. The welcome
+    has one without a turn."""
 
-    def __init__(self, research: Research | None, turn_id: str) -> None:
+    def __init__(self, research: Research | None, turn_id: str | None) -> None:
         self._research = research
         self.turn_id = turn_id
         self.enabled = bool(research and research.measure)
@@ -502,7 +509,7 @@ class Research:
         if self.measure:
             self.write(service, event, turn=turn, data=data)
 
-    def turn_log(self, turn_id: str) -> TurnLog:
+    def turn_log(self, turn_id: str | None) -> TurnLog:
         return TurnLog(self, turn_id)
 
     async def _header(self) -> None:
@@ -658,13 +665,18 @@ def register_research_verbs(
     *,
     is_busy: Callable[[], bool],
     on_participant_change: Callable[[], Awaitable[None]],
+    check_participant: Callable[[], None] = lambda: None,
 ) -> None:
+    """``check_participant`` raises to refuse a code (the welcome is running)."""
+
     @dispatcher.verb("research.status", args_model=_EmptyArgs)
     async def _research_status(_args: _EmptyArgs) -> dict:
         return research.status()
 
     @dispatcher.verb("research.set", args_model=_ResearchSetArgs)
     async def _research_set(args: _ResearchSetArgs) -> dict:
+        if args.participant is not None:
+            check_participant()
         return await research.change(
             measure=args.measure,
             waiting=args.waiting,

@@ -160,6 +160,32 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             assert (await client.cmd("ring.off"))["ok"] is True
             await client.cmd("research.set", waiting=False)
 
+            # Step 8: _run wires the welcome, its lock, Stop all and the close.
+            assert "routine.run" in status["verbs"] and "routine.skip" in status["verbs"]
+
+            def welcomes() -> list[dict[str, Any]]:
+                return [e["data"] for e in client.events if e["topic"] == "routine.done"
+                        and e["data"]["routine"] == "onboarding"]
+
+            ack = await client.cmd("routine.run", routine="onboarding")
+            assert ack["ok"] is True, ack
+            assert (await client.cmd("chat.status"))["result"]["state"] == "welcome"
+            assert (await client.cmd("ring.off"))["code"] == "PERIPHERAL_BUSY"
+            ack = await client.cmd("robot.stop_all")
+            assert "routine" in ack["result"]["stopped"]
+            await client.until(lambda: len(welcomes()) == 1)
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}/", subprotocols=["bearer", TOKEN]
+            ) as starter:
+                other = _Client(starter)
+                ack = await other.cmd("routine.run", routine="onboarding")
+                assert ack["ok"] is True, ack
+            await client.until(lambda: len(welcomes()) == 2)
+            assert [w["outcome"] for w in welcomes()] == ["cancelled", "cancelled"]
+            await client.until(lambda: [
+                e["data"]["state"] for e in client.events if e["topic"] == "robot.state"
+            ][-1] == "idle")
+
             # A power-off that goes ahead stops the answer, reason restart.
             first = (await client.cmd("chat.send", text="One?"))["result"]
             await client.until(lambda: len(fake.chat_requests()) >= 3)

@@ -13,7 +13,7 @@ Wraps :class:`~rsc_host.hal.base.AudioBackend` with:
   ``audio.capture.stop``.
 
 * **The voice guard (V9)** — while ``guard()`` is true (the robot listens,
-  transcribes or speaks), everyone else's play and capture requests are refused
+  transcribes, speaks or gives its welcome), everyone else's play and capture requests are refused
   as busy. The voice turn itself passes ``voice=True``, which also stops
   whatever was already playing or recording.
 
@@ -64,22 +64,25 @@ class Audio:
         self._capture_is_voice = False
         self._restore_rate: int | None = None
 
-        #: True while the voice turn owns the speaker and microphone (V9). Set
+        #: True while the robot itself owns the speaker and microphone (V9). Set
         #: once chat has started; None means nothing is guarded.
         self.guard: Callable[[], bool] | None = None
 
         #: True for the whole answer, thinking included (VC4).
         self.answering: Callable[[], bool] | None = None
 
+        #: What a refused request is told.
+        self.busy_message: Callable[[], str] = lambda: BUSY_MESSAGE
+
     def check_idle(self) -> None:
         """The sound test's check: refused while the robot is busy at all (VC4)."""
         if self.answering is not None and self.answering():
-            raise PeripheralBusyError(BUSY_MESSAGE)
+            raise PeripheralBusyError(self.busy_message())
 
     def check_free(self) -> None:
         """Raise :class:`PeripheralBusyError` while the voice turn owns the audio."""
         if self.guard is not None and self.guard():
-            raise PeripheralBusyError(BUSY_MESSAGE)
+            raise PeripheralBusyError(self.busy_message())
 
     # ---- Playback ----
 
