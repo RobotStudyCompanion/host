@@ -1,8 +1,8 @@
 """Research mode: two switches, the participant code, and the timing log.
 
 **Switches (L3, S3-14, S3-15).** ``measure`` writes timings to the log;
-``waiting`` will start waiting routines while an answer loads (step 7; stored
-only for now). Both are off by default and kept in ``research.json``, so a
+``waiting`` starts the waiting routine while an answer loads
+(:mod:`rsc_host.routines.waiting`). Both are off by default and kept in ``research.json``, so a
 reboot mid-session doesn't quietly stop measuring. The participant code (P1)
 is memory only and cleared at every start, so a code left from the last
 session can't mislabel the next one.
@@ -48,6 +48,12 @@ speak      sentence          index, characters, synth_s, waited_s
 speak      robot_speech_start (none)
 speak      robot_speech_end  outcome, sentences
 chat       turn_end          outcome, reason, stopped_by, truncated, spoken, ...
+routine    start             routine, run_id
+routine    action_start      action
+routine    action_end        action, how (done, cut)
+routine    action_skipped    action, why
+routine    cue               (none): the button light, as the answer starts
+routine    end               outcome, reason, actions (how many ran)
 robot      state             every robot.state change
 robot      button            a press, with the state it arrived in
 system     sample            once a second while measuring

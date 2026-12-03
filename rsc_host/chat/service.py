@@ -31,6 +31,11 @@ and saves the question; from there it is the same turn as a typed one. While the
 answer is written, its sentences go to a :class:`~rsc_host.voice.speaker.Speaker`
 when the turn is spoken (D6, V8). ``chat.done`` still means the writing ended;
 the robot is free only after the last sound.
+
+**Waiting (step 7).** With the research switch on, the waiting routine runs from
+the question until the answer starts: the first sound, or the first text when
+the answer isn't read aloud. :meth:`ChatService._finish_turn` and
+:meth:`ChatService._end_unheard` end it in any case, before the robot is free.
 """
 from __future__ import annotations
 
@@ -68,6 +73,7 @@ from rsc_host.events import EventBus
 from rsc_host.protocol import Event
 from rsc_host.research import Research, TurnLog
 from rsc_host.robot_state import LISTENING, SPEAKING, THINKING, TRANSCRIBING, RobotState
+from rsc_host.routines import RoutineRunner, Waiting
 from rsc_host.settings import Settings
 from rsc_host.state import FREE_FLOOR_MB, free_mb
 from rsc_host.voice import PRESS_CHECK_S, Voice
@@ -176,6 +182,8 @@ class ChatService:
         research: Research,
         llm: LlmClient,
         voice: Voice,
+        routines: RoutineRunner,
+        waiting: Waiting | None = None,
         turn_timeout_s: float = TURN_TIMEOUT_S,
         warmup_retry_s: float = WARMUP_RETRY_S,
     ) -> None:
@@ -187,6 +195,8 @@ class ChatService:
         self.research = research
         self.llm = llm
         self.voice = voice
+        self.routines = routines
+        self.waiting = waiting
         self.turn_timeout_s = turn_timeout_s
         self.warmup_retry_s = warmup_retry_s
 
@@ -445,7 +455,8 @@ class ChatService:
         wait: bool = False,
     ) -> bool:
         """Stop the running turn (``turn_id``, if given, must match): listening,
-        transcribing, writing and speech together. Speech is silent on return."""
+        transcribing, writing, speech and the waiting routine together. Speech is
+        silent, and the routine over, on return."""
         turn = self._turn
         if turn is None or (turn_id is not None and turn.turn_id != turn_id):
             return False
@@ -466,7 +477,10 @@ class ChatService:
         if turn.stream is not None:
             turn.stream.cut()
         if speaker is not None:
-            await speaker.stop()
+            # Together: neither waits for the other.
+            await asyncio.gather(speaker.stop(), self.routines.stop(reason, turn.turn_id))
+        else:
+            await self.routines.stop(reason, turn.turn_id)
         if wait:
             await turn.finished.wait()
         return stopped
@@ -654,6 +668,43 @@ class ChatService:
             **await self.voice.facts(),
         }
 
+    # ---- the waiting routine ----
+
+    def _start_waiting(self, turn: _Turn) -> None:
+        if self.waiting is not None and turn.tlog.waiting and turn.stop_reason is None:
+            self.routines.start(self.waiting, turn.turn_id, turn.tlog)
+
+    def _text_shown(self, turn: _Turn, *, first: bool) -> None:
+        """Text is showing: the answer has started, unless a voice will say it."""
+        speaker = turn.speaker
+        silent = speaker is not None and speaker.result is not None
+        if not turn.wants_speech or turn.not_spoken is not None or silent:
+            self.routines.end("first_text", turn.turn_id)
+        elif first and speaker is None:
+            # Muted is decided at the first whole sentence, which may come much
+            # later. In the background: reading it must not delay the text.
+            self._spawn(self._end_waiting_if_muted(turn))
+
+    async def _end_waiting_if_muted(self, turn: _Turn) -> None:
+        try:
+            muted = await self.voice.speaker_muted()
+        except Exception:
+            log.exception("could not read whether the speaker is muted")
+            return
+        if muted:
+            self.routines.end("first_text", turn.turn_id)
+
+    async def _end_waiting(self, turn: _Turn, result: _Result) -> None:
+        """The turn is ending: the routine ends too, if it is still running."""
+        if turn.stop_reason is not None:
+            await self.routines.stop(turn.stop_reason, turn.turn_id)
+        elif result.outcome == "done" and result.text:
+            # Text with nothing to say aloud, or an answer too short for a delta.
+            self.routines.end("first_text", turn.turn_id)
+        else:
+            await self.routines.stop("answer_failed", turn.turn_id)
+        await self.routines.settled(turn.turn_id)
+
     # ---- the voice turn, up to its question ----
 
     async def _run_voice_turn(self, turn: _Turn) -> None:
@@ -715,6 +766,7 @@ class ChatService:
 
         self.robot.set_state(TRANSCRIBING)
         await self.robot.announce(turn.tlog)
+        self._start_waiting(turn)
         loop = asyncio.get_running_loop()
         pcm = await loop.run_in_executor(None, to_stt_rate, recording.pcm)
         if turn.stop_reason is not None:
@@ -751,6 +803,13 @@ class ChatService:
 
     async def _end_unheard(self, turn: _Turn, outcome: str, reason: str) -> None:
         """The end of a voice turn that became no question."""
+        if outcome == "nothing":
+            why = "nothing_heard"
+        elif outcome == "cancelled":
+            why = turn.stop_reason or "stopped_by_user"
+        else:
+            why = "listen_failed"
+        await self.routines.stop(why, turn.turn_id)
         self.research.watchdog.stop()
         turn.tlog.sync()
         self._turn = None
@@ -791,6 +850,8 @@ class ChatService:
                 muted = False
             if muted:
                 turn.not_spoken = "muted"
+                if turn.next_index:
+                    self._text_shown(turn, first=False)
                 return
             if turn.stop_reason is not None:
                 return
@@ -807,6 +868,8 @@ class ChatService:
             await io.audio.stop_capture()    # then the microphone
 
         async def _started() -> None:
+            # Returns at once: the first sound doesn't wait for the routine.
+            self.routines.end("first_sound", turn.turn_id)
             turn.tlog.line("speak", "robot_speech_start")
             await self._publish("robot_speech.started", {"turn_id": turn.turn_id})
             await self.robot.announce(turn.tlog)
@@ -820,6 +883,8 @@ class ChatService:
             }, at=at)
 
         async def _done(result: SpeechResult) -> None:
+            if result.outcome == "failed" and (turn.next_index or turn.written):
+                self._text_shown(turn, first=False)
             if result.started or result.outcome == "failed":
                 turn.tlog.line("speak", "robot_speech_end", {
                     "outcome": result.outcome, "sentences": result.sentences,
@@ -838,8 +903,9 @@ class ChatService:
     # ---- the turn ----
 
     async def _run_turn(self, turn: _Turn) -> None:
-        if turn.source != SOURCE_VOICE:   # a voice turn's is running since the press
+        if turn.source != SOURCE_VOICE:   # a voice turn's are running already
             self.research.watchdog.start()
+            self._start_waiting(turn)
         result = _Result("failed", "error", "")
         try:
             result = await self._generate(turn)
@@ -980,6 +1046,7 @@ class ChatService:
         turn.next_index += 1
         turn.sent += text
         await self._publish("chat.delta", {"turn_id": turn.turn_id, "index": index, "text": text})
+        self._text_shown(turn, first=index == 0)
         if self.store is not None and turn.answer_id is not None:
             await self.store.set_text(turn.answer_id, turn.sent)
 
@@ -1030,6 +1097,7 @@ class ChatService:
                     await speaker.wait()
         except Exception:
             log.exception("chat turn %s: waiting for the speech failed", turn.turn_id)
+        await self._end_waiting(turn, result)
         worst_lag = self.research.watchdog.stop()
         end: dict[str, Any] = {
             "outcome": result.outcome,

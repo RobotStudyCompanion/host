@@ -250,13 +250,14 @@ when a later release improves it.
 | `ring.modes` |, | `{"modes": [...]}` |
 | `ring.status` |, | Availability, socket, pixel count, brightness, `current_mode`, `current_params` |
 
-Modes: `off`, `solid`, `pulse`, `spin`, `sweep`.
+Modes: `off`, `solid`, `pulse`, `spin`, `sweep`, `rainbow` (all the colours around
+the ring, turning; it takes no colour).
 
 | Param | Limits | If omitted |
 |---|---|---|
 | `r`, `g`, `b` | Each a number, 0–255 | The mode's default colour |
 | `rgb` | A list of exactly three numbers, each 0–255. Wins over `r`, `g`, `b` | As above |
-| `period_ms` | A number, 50–60000 | `pulse` 1500, `spin` and `sweep` 1000 |
+| `period_ms` | A number, 50–60000 | `pulse` 1500, `spin` and `sweep` 1000, `rainbow` 2500 (one turn) |
 
 Giving only some of `r`, `g`, `b` uses the default colour, but whichever are
 given must still be valid. See [param validation](#param-validation).
@@ -320,6 +321,11 @@ Sending `mood`, `mood_cycle`, `bright` or `face` records the value in
 reports. `bright` also records `auto_bright: false`, as the firmware turns it
 off. `face` records the mood as `CUSTOM`. A report line from the screen
 overrides any of these.
+
+The host itself also sends `show:<FACE>` and `show:off` (a face for a while, not
+saved; the screen goes back by itself). Only the [waiting routine](#the-waiting-routine)
+uses them; no verb does. `show:off` is also sent at start-up. The face `THINKING`
+exists only this way: `cyd.mood` refuses it.
 
 All return `PERIPHERAL_UNAVAILABLE` without `pyserial-asyncio` or a panel.
 
@@ -435,6 +441,7 @@ through its usual stop path, so each publishes its usual event:
 
 | Name in `stopped` | What stops | Same as | Event |
 |---|---|---|---|
+| `routine` | The [waiting routine](#the-waiting-routine). It is stopped first | none | `routine.done` with `outcome: "stopped"`, reason `stopped_by_user` |
 | `flippers` | Every flipper, ramps included | `flipper.stop_all` | `flipper.<id>.state` |
 | `holds` | Every servo hold | `servo.hold.stop` without `id` | none (holds publish no event) |
 | `chat` | A running answer | `chat.stop` | `chat.done` with `outcome: "stopped"`, reason `stopped_by_user` |
@@ -453,6 +460,50 @@ logged on the robot, left out of `stopped`, and the other parts still stop.
 Volume, mute, mic mute, the face and the screen are not touched. The answer is
 cut as `chat.stop` cuts it, so `chat.done` may arrive just after the result.
 On a robot whose chat didn't start, there is no answer to stop.
+
+### The waiting routine
+
+With the research switch `waiting` on, the robot shows that it is thinking: from
+the moment a typed question is accepted (`chat.turn`) or a spoken one has been
+recorded (`robot.state` `transcribing`), until the answer starts.
+
+| Verb | Args | Result |
+|---|---|---|
+| `routine.status` |, | `{"routine": null}`, or `{"routine": {...}}` with what `routine.started` carried |
+
+**While it runs, some commands are refused** with `PERIPHERAL_BUSY` (`The robot is
+answering`), from every console. `locks` in `routine.started` lists them:
+
+- `flipper.left`, `.right` and `.m3`, unless `speed` is 0
+- `servo.hold`, `servo.calibrate`, `servo.calibration.reset`
+- `ring.mode`, `ring.off`, `button_led`
+- every `cyd.*` verb except `cyd.bright` (so also `cyd.raw`)
+
+Everything else works, and every stop does. A bad argument still gets
+`INVALID_ARGS`. The commands are free from `routine.done` on.
+
+A flipper that is turning or held when the routine wants to use one is left
+alone. A flipper stop from a console ends the routine's flipper movement for the
+rest of that wait.
+
+At the end the ring and the face are as they were before. The button light flashes
+once (dark, then full) if an answer started. That flash publishes no
+`button_led.state` and may still show just after `routine.done`.
+
+| `outcome` | `reason` | When | Button light |
+|---|---|---|---|
+| `done` | `first_sound` | The robot's first sound | yes |
+| `done` | `first_text` | The first text, when the answer isn't read aloud: not asked to, muted, nothing to say aloud, or speech failed before any sound | yes |
+| `stopped` | `stopped_by_user` | `chat.stop`, a held button press, `robot.stop_all`, the audio stops during a voice turn | no |
+| `stopped` | `deleted` | The chat was deleted | no |
+| `stopped` | `restart` | Power-off, reboot, or the host stopping | no |
+| `stopped` | `nothing_heard`, `listen_failed` | The spoken question became no question | no |
+| `stopped` | `answer_failed` | The answer failed, or was empty | no |
+| `failed` | `error` | The routine itself broke | no |
+| `timeout` | none | 240 s passed | no |
+
+The answer goes on after `failed` and `timeout`. `routine.done` always comes before
+`robot.state` `idle`.
 
 ### System
 
@@ -852,7 +903,7 @@ command in the console's Advanced panel.
 | Field | Meaning |
 |---|---|
 | `measure` | Timings are written to the log. Off by default; kept across a restart |
-| `waiting` | Waiting routines run while an answer loads (from step 7; stored only for now). Off by default; kept across a restart |
+| `waiting` | [The waiting routine](#the-waiting-routine) runs while an answer loads. A question uses the switch as it was when it started. Off by default; kept across a restart |
 | `participant` | The participant code, or `null`. Letters, digits, `-` and `_`, 1 to 16 characters; anything else is `INVALID_ARGS`. `""` clears it. **Cleared at every start** |
 | `log_ok` | `false` when the log can't be written; `log_error` then says why. Chat carries on |
 | `log_error` | Only when `log_ok` is `false` |
@@ -871,6 +922,8 @@ Any change publishes `research.changed`.
   the last one's chat. Setting the same code again changes nothing.
 - A turn reads `measure` and the participant once, when it starts, and logs to
   its end even if they change meanwhile.
+- Changing the participant code also starts the waiting routine's shuffled actions
+  afresh.
 
 The log is JSON Lines in `<state folder>/logs/`: one file per start,
 `startup-<startup_count>-<part>.jsonl` (`startup-0007-01.jsonl`), with the next
@@ -891,6 +944,14 @@ waited_s}`, `robot_speech_start` and `robot_speech_end` `{outcome, sentences}`.
 `turn_start` has `source: "voice"`. `turn_end` comes after the last sound and has
 `spoken` (the answer was to be read aloud) and, if not, `not_spoken` (`muted` or
 `not_requested`). `header` has `stt` and `tts`, each `{name, version}`.
+
+Lines about the waiting routine, while measuring: `routine` `start` `{routine,
+run_id}`, `action_start` `{action}`, `action_end` `{action, how}` (`done` or `cut`),
+`action_skipped` `{action, why}` (`flipper_moving`, `flipper_stopped`,
+`unavailable`, `error`), `cue` `{}` and `end` `{outcome, reason, actions}` (how many
+ran). The actions are `excited`, `flippers`, `rainbow` and `wave`. An action that
+breaks after `action_start` gets `action_skipped` instead of `action_end` and isn't
+counted.
 
 **The export.** `/files/download` with `{"export": true}` sends one zip of
 everything on the robot, only while `measure` or `waiting` is on (otherwise
@@ -928,6 +989,8 @@ everything on the robot, only while `measure` or `waiting` is on (otherwise
 | `robot_speech.done` | `{"turn_id", "outcome", "reason"?}` |
 | `chat.file.deleted` | `{"id", "conversation_id", "message_id"}` |
 | `robot.state` | `{"state", "turn_id"?}` |
+| `routine.started` | `{"run_id", "routine": "waiting", "turn_id", "locks": [...]}` |
+| `routine.done` | `{"run_id", "routine", "turn_id", "outcome", "reason"?}` |
 | `settings.changed` | Same as the `settings.get` result |
 | `research.changed` | Same as the `research.status` result |
 
@@ -957,7 +1020,7 @@ changes.
 
 | Field | Values |
 |---|---|
-| `mood` | One of the ten `cyd.mood` names, `"CUSTOM"` after `face`, or `null` |
+| `mood` | One of the ten `cyd.mood` names, `"THINKING"` during the waiting routine, `"CUSTOM"` after `face`, or `null` |
 | `cycle` | `true` while the screen cycles moods, or `null` |
 | `bright` | The brightness setting, 0..100, or `null`. Not auto-brightness's own changes |
 | `auto_bright` | bool or `null` |

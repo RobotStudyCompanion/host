@@ -44,11 +44,14 @@ submit→talked   seconds from submit to the robot's last sound: the total the
                 latency whiteboard asks for
 stt s           seconds speech to text took
 tts s           seconds text to speech took, over all sentences
+wait s          seconds the waiting routine ran, from its start to its end
+actions         how many of its actions ran
 ==============  ==============================================================
 
 A turn that was not spoken, or not asked by voice, has "—" in the columns that
-don't apply. A spoken answer that failed or was stopped before its first sound
-has no sound columns.
+don't apply. So has a turn without the waiting routine, in its two columns. A
+spoken answer that failed or was stopped before its first sound has no sound
+columns.
 
 Samples come once a second, so a turn shorter than that may fall between two;
 "during the turn" therefore includes the sample just before it starts and just
@@ -76,14 +79,17 @@ COLUMNS = [
     "outcome", "reason", "lag ms", "temp °C", "cpu %", "throttled",
     "spoken", "talk→text", "text→1st", "1st→sound", "sound→last", "submit→talked",
     "stt s", "tts s",
+    "wait s", "actions",
 ]
 
 #: A turn's lines, by service and event; the ones with the same event name in
 #: two services need both.
-_LISTEN_STT = {
+_BY_SERVICE = {
     ("listen", "user_speech_end"): "user_speech_end",
     ("stt", "start"): "stt_start",
     ("stt", "end"): "stt_end",
+    ("routine", "start"): "routine_start",
+    ("routine", "end"): "routine_end",
 }
 _ONCE = {
     "turn_start", "llm_request", "llm_first_token", "llm_end", "turn_end",
@@ -151,11 +157,11 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
         turn = line.get("turn")
         if not turn:
             continue
-        event = _LISTEN_STT.get((line.get("service"), event), event)
+        event = _BY_SERVICE.get((line.get("service"), event), event)
         if event == "sentence":
             synth.setdefault((run, turn), []).append(line.get("data", {}).get("synth_s"))
             continue
-        if event not in _ONCE and event not in _LISTEN_STT.values():
+        if event not in _ONCE and event not in _BY_SERVICE.values():
             continue
         key = (run, turn)
         if key not in turns:
@@ -232,6 +238,8 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
             "submit→talked": _num(_between(submit, last) if sound else None),
             "stt s": _num(_between(t.get("stt_start"), text)),
             "tts s": _num(float(sum(made)) if made else None),
+            "wait s": _num(_between(t.get("routine_start"), t.get("routine_end"))),
+            "actions": _num((t.get("routine_end") or {}).get("data", {}).get("actions")),
         })
     return rows
 

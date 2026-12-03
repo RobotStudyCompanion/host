@@ -159,7 +159,9 @@ corrects it.
 4. `screen:on` **and** `resume`, every time, whatever the probe said. Old
    firmware answers `ERR` to `screen:on`; new firmware takes `resume` as
    harmless. A probe garbled three times can no longer leave the screen dark.
-5. `report`. Old firmware answers `ERR`, which is ignored.
+5. `show:off`, in case the host crashed while a routine was showing a face
+   (step 7). Old firmware answers `ERR`, which is ignored.
+6. `report`. Old firmware answers `ERR`, which is ignored.
 
 A screen that was missed (unplugged, or garbled every time) still sends
 `host_ready` when it boots, and the host then turns push on and pushes the

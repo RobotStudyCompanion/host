@@ -52,6 +52,8 @@ MOODS: tuple[str, ...] = (
 )
 #: What the screen reports after ``face``, ``face_l`` or ``face_r``.
 CUSTOM_FACE = "CUSTOM"
+#: A face only ``show`` can show. ``cyd.mood`` refuses it.
+THINKING_FACE = "THINKING"
 
 
 def _parse_int(payload: str) -> dict:
@@ -65,7 +67,7 @@ def _parse_empty(payload: str) -> dict:
 
 def _parse_face(payload: str) -> dict:
     name = payload.strip().upper()
-    if name not in MOODS and name != CUSTOM_FACE:
+    if name not in MOODS and name not in (CUSTOM_FACE, THINKING_FACE):
         raise ValueError(f"unknown face {payload.strip()!r}")
     return {"value": name}
 
@@ -430,6 +432,23 @@ class CydBridge:
         await self._write_quietly(
             ("screen:off",) if self._supports_push else ("pause", "clear", "led:off")
         )
+
+    # ---- A face for a while (routines) ----
+    #
+    # The screen keeps the face it had underneath, saves nothing, and reports
+    # what it shows, so the host records nothing here. Old firmware answers ERR.
+
+    async def show(self, face: str) -> bool:
+        """Show ``face`` until :meth:`show_off`. False if it wasn't sent."""
+        return await self._write_quietly((f"show:{face}",))
+
+    async def show_off(self) -> bool:
+        """Back to the face before. Harmless if nothing is shown this way."""
+        return await self._write_quietly(("show:off",))
+
+    @property
+    def available(self) -> bool:
+        return getattr(self._backend, "available", True)
 
     async def request_report(self) -> None:
         """Ask for a full report. Old firmware answers ERR, which is ignored."""
