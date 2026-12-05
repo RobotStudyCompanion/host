@@ -18,6 +18,7 @@ from rsc_host.config import ChatSettings, VoiceSettings
 from rsc_host.dispatch import Dispatcher
 from rsc_host.events import EventBus
 from rsc_host.protocol import Ack, Cmd, Event
+from rsc_host.routines import Waiting
 from rsc_host.state import StateStore
 from rsc_host.voice import VoiceIO
 from tests.fake_ollama import FakeOllama
@@ -41,6 +42,7 @@ class Rig:
         bus: EventBus | None = None,
         voice_settings: VoiceSettings | None = None,
         voice_io: VoiceIO | None = None,
+        waiting: Waiting | None = None,
     ) -> None:
         self.directory = directory
         self.fake = fake
@@ -51,6 +53,7 @@ class Rig:
         self.bus = bus or EventBus()
         self.voice_settings = voice_settings or NO_SPEECH_SERVICES
         self.voice_io = voice_io
+        self.waiting = waiting
         self.events: list[Event] = []
         self._new = asyncio.Event()
         self._collector: asyncio.Task[None] | None = None
@@ -76,6 +79,7 @@ class Rig:
             startup_count=self.startup_count,
             voice_settings=self.voice_settings,
             voice_io=self.voice_io,
+            waiting=self.waiting,
         )
         if wait_ready:
             await self.until(lambda: self.chat.llm_ready, 5.0)

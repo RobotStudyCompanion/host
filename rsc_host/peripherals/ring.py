@@ -12,11 +12,12 @@ Modes shipped in this file:
 * ``pulse``   — sinusoidal brightness modulation
 * ``spin``    — one lit pixel walks around the ring
 * ``sweep``   — alias for spin (used by the legacy test script)
+* ``rainbow`` — all the colours around the ring, turning
 
-Adding a new mode later — say a rainbow — is::
+Adding a new mode is::
 
-    @ring_mode("rainbow")
-    async def _rainbow(ring, backend, params):
+    @ring_mode("my_mode")
+    async def _my_mode(backend, params):
         while True:
             # ... write frames ...
             await asyncio.sleep(0.03)
@@ -28,6 +29,7 @@ Events emitted:
 from __future__ import annotations
 
 import asyncio
+import colorsys
 import logging
 import math
 from collections.abc import Awaitable, Callable
@@ -46,6 +48,9 @@ log = logging.getLogger(__name__)
 ModeFn = Callable[[RingBackend, dict[str, Any]], Awaitable[None]]
 
 _modes: dict[str, ModeFn] = {}
+
+#: How bright the rainbow is, 0 to 255.
+RAINBOW_LEVEL = 150
 
 
 def ring_mode(name: str) -> Callable[[ModeFn], ModeFn]:
@@ -150,6 +155,28 @@ async def _sweep(backend: RingBackend, params: dict[str, Any]) -> None:
     await _spin(backend, params)
 
 
+@ring_mode("rainbow")
+async def _rainbow(backend: RingBackend, params: dict[str, Any]) -> None:
+    """All the colours around the ring, turning.
+
+    Params:
+        period_ms: time for one full turn (default 2500)
+    """
+    period_s = float(params.get("period_ms", 2500)) / 1000.0
+    n = backend.pixel_count
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    while True:
+        turned = (loop.time() - began) / period_s
+        for i in range(n):
+            r, g, b = colorsys.hsv_to_rgb((i / n - turned) % 1.0, 1.0, 1.0)
+            await backend.set_pixel(i, Colour(
+                int(r * RAINBOW_LEVEL), int(g * RAINBOW_LEVEL), int(b * RAINBOW_LEVEL)
+            ))
+        await backend.show()
+        await asyncio.sleep(0.03)  # ~33 Hz
+
+
 # ---- Peripheral wrapper ----
 
 
@@ -167,6 +194,10 @@ class Ring:
         self._current_mode: str | None = None
         self._current_params: dict[str, Any] = {}
         self._lock = asyncio.Lock()
+
+    @property
+    def available(self) -> bool:
+        return self._backend.available
 
     @property
     def current_mode(self) -> str | None:

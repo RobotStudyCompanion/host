@@ -1053,7 +1053,7 @@ class TestLog:
         ).stdout
         [row] = list(csv.DictReader(io.StringIO(out)))
         assert row["source"] == "voice" and row["spoken"] == "on"
-        assert [k for k, v in row.items() if v == "—"] == ["reason"], row
+        assert [k for k, v in row.items() if v == "—"] == ["reason", "wait s", "actions"], row
         for column in ("talk→text", "text→1st", "1st→sound", "sound→last", "submit→talked",
                        "stt s", "tts s"):
             assert float(row[column]) >= 0, column

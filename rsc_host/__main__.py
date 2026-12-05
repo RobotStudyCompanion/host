@@ -22,6 +22,7 @@ from rsc_host.dispatch import default_dispatcher, verb
 from rsc_host.events import default_bus
 from rsc_host.file_endpoints import build_file_download_handler, build_file_upload_handler
 from rsc_host.peripherals.registry import setup as setup_peripherals
+from rsc_host.routines import Waiting
 from rsc_host.server import Server, build_ssl_context
 from rsc_host.state import StateStore, bump_startup_count
 from rsc_host.voice import VoiceIO
@@ -153,6 +154,7 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
             startup_count=_startup_count,
             voice_settings=config.voice,
             voice_io=VoiceIO.of(peripherals, config.audio),
+            waiting=Waiting.of(peripherals),
         )
     except Exception:
         log.exception("chat could not start; the rest of the daemon runs without it")
@@ -161,6 +163,8 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
         peripherals.stop_answer = services.stop_answer
         # The audio stop verbs stop a voice turn (V9).
         peripherals.voice_busy = services.robot.voice_busy
+        # Stop all, a power change and a flipper stop reach the routine.
+        peripherals.routines = services.routines
 
     server = Server(
         dispatcher=default_dispatcher,

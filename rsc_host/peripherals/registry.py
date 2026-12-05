@@ -29,7 +29,7 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -55,6 +55,9 @@ from rsc_host.peripherals.button_led import ButtonLed
 from rsc_host.peripherals.cyd import CydBridge, curated_cyd_verbs
 from rsc_host.peripherals.flipper import Flipper
 from rsc_host.peripherals.ring import Ring, registered_modes as ring_modes
+
+if TYPE_CHECKING:
+    from rsc_host.routines import RoutineRunner
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +117,9 @@ class Peripherals:
     # True while a voice turn owns the speaker and microphone (V9): the two
     # audio stop verbs then stop the turn. __main__ sets it with stop_answer.
     voice_busy: Callable[[], bool] | None = None
+    # The routines, which Stop all and a power change stop first. __main__ sets
+    # it with stop_answer.
+    routines: RoutineRunner | None = None
     # ``audio.mic_mute``'s own path (screen and event included), which a press
     # that starts listening uses to unmute (V8). Set by setup().
     set_mic_mute: Callable[[bool], Awaitable[dict]] | None = None
@@ -675,6 +681,8 @@ async def setup(
     # reboot. Then ask what it shows rather than setting a face: the face is
     # the screen's to keep.
     await cyd.screen_on()
+    # In case the host crashed while a routine was showing a face.
+    await cyd.show_off()
     await cyd.request_report()
 
     flippers = {
@@ -690,11 +698,19 @@ async def setup(
         with motion.flipper_stopped(flipper):
             await flipper.stop()
 
+    def _console_stops_flipper() -> None:
+        """S7-08: a running routine then leaves the flippers alone. Called
+        before the stop, so the routine can't start one again after it."""
+        if peripherals.routines is not None:
+            peripherals.routines.flipper_stopped()
+
     # ---- Verb registration ----
 
     def register_flipper(name: str, flipper: Flipper) -> None:
         @dispatcher.verb(f"flipper.{name}", args_model=_FlipperArgs)
         async def _handler(args: _FlipperArgs) -> dict:
+            if args.speed == 0:
+                _console_stops_flipper()
             with motion.speed_set(flipper, args.speed):
                 await flipper.set_speed(args.speed, ramp_ms=args.ramp_ms)
             return {
@@ -705,6 +721,7 @@ async def setup(
 
         @dispatcher.verb(f"flipper.{name}.stop", args_model=_FlipperStopArgs)
         async def _stop_handler(_args: _FlipperStopArgs) -> dict:
+            _console_stops_flipper()
             await _stop_flipper(flipper)
             return {"id": flipper.id, "speed": 0.0}
 
@@ -714,6 +731,7 @@ async def setup(
     @dispatcher.verb("flipper.stop_all", args_model=_EmptyArgs)
     async def _flipper_stop_all(_args: _EmptyArgs) -> dict:
         """Stop every flipper at once — the verb a panicking client wants."""
+        _console_stops_flipper()
         await asyncio.gather(*(_stop_flipper(f) for f in flippers.values()))
         return {"stopped": sorted(flippers)}
 
@@ -1151,6 +1169,11 @@ async def setup(
             except Exception:
                 log.warning("pre-%s: %s failed", action, what, exc_info=True)
 
+        # The routine first: it could move a flipper again, and when it ends it
+        # puts the ring's light back.
+        if peripherals.routines is not None:
+            await _try("stop the routine", peripherals.routines.close())
+
         # Through the stop verbs' path, so a running ramp is cancelled (it
         # would otherwise drive the servo again) and each flipper publishes
         # its state. Then cease every pulse train, as before.
@@ -1186,6 +1209,8 @@ async def setup(
         async def _failed(reason: str) -> None:
             # logind said no after the caller was told yes: the robot stays up.
             # Light the screen again and tell every console it isn't going down.
+            if peripherals.routines is not None:
+                peripherals.routines.reopen()
             await cyd.screen_on()
             await bus.publish(
                 Event(
@@ -1334,6 +1359,10 @@ async def setup(
             except Exception:
                 log.exception("robot.stop_all: stopping %s failed", name)
 
+        async def _routine() -> bool:
+            routines = peripherals.routines
+            return routines is not None and await routines.stop("stopped_by_user")
+
         async def _flippers() -> bool:
             # One at a time, so one that fails can't leave another turning.
             ran = False
@@ -1380,6 +1409,9 @@ async def setup(
             await button_led.set_mode("off")
             return True
 
+        # The routine first: it could start a flipper again, and when it ends it
+        # puts the ring's light back.
+        await _part("routine", _routine)
         # Holds before flippers: stopping a flipper also ends its servo's
         # hold, which would hide that one was running.
         await _part("holds", _holds)
@@ -1389,7 +1421,10 @@ async def setup(
         await _part("capture", _capture)
         await _part("ring", _ring)
         await _part("button_led", _button_led)
-        order = ("flippers", "holds", "chat", "playback", "capture", "ring", "button_led")
+        order = (
+            "routine", "flippers", "holds", "chat", "playback", "capture", "ring",
+            "button_led",
+        )
         return [name for name in order if name in stopped]
 
     @dispatcher.verb("robot.stop_all", args_model=_EmptyArgs)

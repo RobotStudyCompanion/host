@@ -105,6 +105,10 @@ class Dispatcher:
 
     def __init__(self) -> None:
         self._registrations: dict[str, _Registration] = {}
+        #: Asked before every handler: raises ``PeripheralBusyError`` to refuse
+        #: the command (a running routine locks some verbs). Set once chat has
+        #: started.
+        self.check: Callable[[str, BaseModel], None] | None = None
 
     def verb(
         self,
@@ -155,6 +159,8 @@ class Dispatcher:
             return Ack.failure(cmd.id, ErrorCode.INVALID_ARGS, str(exc))
 
         try:
+            if self.check is not None:
+                self.check(cmd.verb, validated)
             result = await reg.handler(validated)
         except Exception as exc:
             classified = classify(exc)

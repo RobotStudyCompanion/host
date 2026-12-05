@@ -146,9 +146,23 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             await client.until(lambda: client.done(zeroth["turn_id"]))
             assert client.done(zeroth["turn_id"])[0]["reason"] == "stopped_by_user"
 
+            # Step 7: _run wires the waiting routine, its lock and Stop all.
+            assert "routine.status" in status["verbs"]
+            await client.cmd("research.set", waiting=True)
+            waited = (await client.cmd("chat.send", text="Wait?"))["result"]
+            await client.until(lambda: [
+                e for e in client.events if e["topic"] == "routine.started"])
+            await client.until(lambda: len(fake.chat_requests()) >= 2)
+            assert (await client.cmd("ring.off"))["code"] == "PERIPHERAL_BUSY"
+            ack = await client.cmd("robot.stop_all")
+            assert ack["result"] == {"stopped": ["routine", "chat"]}
+            await client.until(lambda: client.done(waited["turn_id"]))
+            assert (await client.cmd("ring.off"))["ok"] is True
+            await client.cmd("research.set", waiting=False)
+
             # A power-off that goes ahead stops the answer, reason restart.
             first = (await client.cmd("chat.send", text="One?"))["result"]
-            await client.until(lambda: len(fake.chat_requests()) >= 2)
+            await client.until(lambda: len(fake.chat_requests()) >= 3)
             ack = await client.cmd("system.poweroff", confirm=True, delay_s=0)
             assert ack["result"]["scheduled"] is True
             await client.until(lambda: client.done(first["turn_id"]))
@@ -158,7 +172,7 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             # Shutdown while Ollama sends nothing: _run returns within 2 s.
             fake.closed.clear()
             second = (await client.cmd("chat.send", text="Two?"))["result"]
-            await client.until(lambda: len(fake.chat_requests()) >= 3)
+            await client.until(lambda: len(fake.chat_requests()) >= 4)
             t0 = time.monotonic()
             stop.set()
             await asyncio.wait_for(daemon, 2.0)

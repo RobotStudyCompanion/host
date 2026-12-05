@@ -10,9 +10,10 @@ duty. Modes:
                 than a plain sine for the arcade button's rest state
 
 Cues (V10): the robot's own signals, on top of whatever mode is set: steady on
-while it listens, three quick blinks for "nothing heard" and "busy". A cue
-publishes nothing and changes no mode. A mode set meanwhile is kept and shown
-once the cue ends (DT6).
+while it listens, three quick blinks for "nothing heard" and "busy", one flash
+when an answer starts. A cue publishes nothing and changes no mode. A mode set
+meanwhile is kept and shown once the cue ends (DT6). A new cue replaces the one
+that is showing.
 
 Events emitted:
 
@@ -169,24 +170,29 @@ class ButtonLed:
 
     async def cue_blink(self) -> None:
         """Start three quick blinks; they end by themselves."""
+        await self._cue_steps([(1.0, BLINK_S), (0.0, BLINK_S)] * BLINKS)
+
+    async def cue_flash(self, dark_s: float, full_s: float) -> None:
+        """Start dark, then full; it ends by itself."""
+        await self._cue_steps([(0.0, dark_s), (1.0, full_s)])
+
+    async def _cue_steps(self, steps: list[tuple[float, float]]) -> None:
         async with self._lock:
             await self._cancel_cue()
             self._cue = True
             await self._cancel_task()
-            self._cue_task = asyncio.create_task(self._blink(), name="button-led-blink")
+            self._cue_task = asyncio.create_task(self._show_steps(steps), name="button-led-cue")
 
-    async def _blink(self) -> None:
-        for _ in range(BLINKS):
-            await self._backend.set_duty(self._pin, 1.0)
-            await asyncio.sleep(BLINK_S)
-            await self._backend.set_duty(self._pin, 0.0)
-            await asyncio.sleep(BLINK_S)
+    async def _show_steps(self, steps: list[tuple[float, float]]) -> None:
+        for duty, seconds in steps:
+            await self._backend.set_duty(self._pin, duty)
+            await asyncio.sleep(seconds)
         async with self._lock:
             self._cue, self._cue_task = False, None
             await self._drive()
 
     async def _cancel_cue(self) -> None:
-        """Stop running blinks. Caller holds the lock."""
+        """Stop a running cue. Caller holds the lock."""
         task, self._cue_task = self._cue_task, None
         if task is not None and not task.done():
             task.cancel()

@@ -29,7 +29,7 @@ async def rig():
 
 
 #: What setup() writes when the screen never answers ``vol:``.
-OLD_FIRMWARE_STARTUP = ("", "vol?", "vol?", "vol?", "screen:on", "resume", "report")
+OLD_FIRMWARE_STARTUP = ("", "vol?", "vol?", "vol?", "screen:on", "resume", "show:off", "report")
 
 
 class TestStartupPush:
@@ -61,7 +61,7 @@ class TestStartupPush:
             written = peripherals.serial_backend.written()
             assert written == (
                 "", "vol?", "vol:40", "mute:off", "mic_mute:off",
-                "screen:on", "resume", "report",
+                "screen:on", "resume", "show:off", "report",
             )
         finally:
             await peripherals.stop()
@@ -627,7 +627,7 @@ class TestStartupProbe:
             assert peripherals.cyd.supports_push is True
             assert peripherals.serial_backend.written() == (
                 "", "vol?", "vol?", "vol:100", "mute:off", "mic_mute:off",
-                "screen:on", "resume", "report",
+                "screen:on", "resume", "show:off", "report",
             )
         finally:
             await peripherals.stop()
