@@ -3,8 +3,9 @@ onboarding switch and whether typed questions are answered aloud (D6), in
 ``settings.json`` in the state folder.
 
 On the robot rather than in a browser, because the robot works without a
-computer: its own button asks questions (step 6) and its welcome routine reads
-the onboarding switch (step 8). Every change is published as
+computer: its own button asks questions (step 6). The onboarding switch on means
+"not welcomed yet" (step 8): the end of the welcome and Skip turn it off, a new
+participant code turns it on. Every change is published as
 ``settings.changed``, with the same data as ``settings.get``.
 
 An empty prompt means "use the default", and ``settings.get`` says so by

@@ -36,6 +36,12 @@ the robot is free only after the last sound.
 the question until the answer starts: the first sound, or the first text when
 the answer isn't read aloud. :meth:`ChatService._finish_turn` and
 :meth:`ChatService._end_unheard` end it in any case, before the robot is free.
+
+**The welcome (step 8)** runs in its own chat (:meth:`ChatService.open_welcome`,
+:meth:`ChatService.say_line`). While it runs, a question is accepted only in that
+chat and only in its step 3; :mod:`rsc_host.routines.onboarding` decides. The
+model never reads the welcome's lines: they answer no question
+(:meth:`ChatStore.finished_turns`). Deleting the chat cancels the welcome first.
 """
 from __future__ import annotations
 
@@ -73,7 +79,7 @@ from rsc_host.events import EventBus
 from rsc_host.protocol import Event
 from rsc_host.research import Research, TurnLog
 from rsc_host.robot_state import LISTENING, SPEAKING, THINKING, TRANSCRIBING, RobotState
-from rsc_host.routines import RoutineRunner, Waiting
+from rsc_host.routines import Onboarding, RoutineRunner, Waiting
 from rsc_host.settings import Settings
 from rsc_host.state import FREE_FLOOR_MB, free_mb
 from rsc_host.voice import PRESS_CHECK_S, Voice
@@ -92,6 +98,7 @@ GET_LIMIT_DEFAULT = 50      # S3-10
 GET_LIMIT_MAX = 200
 SOURCE_CONSOLE = "console"
 SOURCE_VOICE = "voice"
+SOURCE_ROUTINE = "routine"
 BY_BUTTON = "button"
 STT_DOWN = "Speech to text is not running on the robot"
 STORAGE_FULL = f"Storage full: less than {FREE_FLOOR_MB} MB free on the robot"
@@ -137,6 +144,7 @@ class _Turn:
     file_ids: list[str] = field(default_factory=list)
     conversation_id: str | None = None
     new_chat: bool = False
+    onboarding: bool = False       # the welcome's question
     stream: ChatStream | None = None
     stop_reason: str | None = None
     stopped_by: str | None = None
@@ -184,6 +192,7 @@ class ChatService:
         voice: Voice,
         routines: RoutineRunner,
         waiting: Waiting | None = None,
+        onboarding: Onboarding | None = None,
         turn_timeout_s: float = TURN_TIMEOUT_S,
         warmup_retry_s: float = WARMUP_RETRY_S,
     ) -> None:
@@ -197,6 +206,7 @@ class ChatService:
         self.voice = voice
         self.routines = routines
         self.waiting = waiting
+        self.onboarding = onboarding
         self.turn_timeout_s = turn_timeout_s
         self.warmup_retry_s = warmup_retry_s
 
@@ -275,7 +285,7 @@ class ChatService:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def _publish(self, topic: str, data: dict[str, Any]) -> None:
+    async def publish(self, topic: str, data: dict[str, Any]) -> None:
         await self._bus.publish(Event(topic=topic, source="host", data=data))
 
     def _require_available(self) -> ChatStore:
@@ -304,18 +314,21 @@ class ChatService:
     async def send(
         self, text: str, conversation_id: str | None, file_ids: list[str] | None = None
     ) -> dict[str, Any]:
+        # First, with nothing awaited between: these two refuse as busy.
+        self._check_welcome(conversation_id)
         turn_id = uuid.uuid4().hex
-        self.robot.claim(turn_id)  # first statement: raises "The robot is answering"
+        self.robot.claim(turn_id)
         turn = _Turn(
             turn_id=turn_id, source=SOURCE_CONSOLE, question=text,
             tlog=self.research.turn_log(turn_id), file_ids=list(file_ids or []),
+            onboarding=self._welcome_running(),
         )
         turn.wants_speech = self.settings.speak_typed and self.voice.io is not None
         if not turn.wants_speech:
             turn.not_spoken = "not_requested"
         self._turn = turn
         try:
-            self._require_room()
+            self.require_room()
             title, files = await self._save_question(turn, conversation_id)
         except BaseException:
             self._give_back(turn)
@@ -325,7 +338,7 @@ class ChatService:
         return {"turn_id": turn_id, "conversation_id": turn.conversation_id,
                 "new_chat": turn.new_chat}
 
-    def _require_room(self) -> ChatStore:
+    def require_room(self) -> ChatStore:
         store = self._require_available()
         space = self.free_mb()
         if space is not None and space < FREE_FLOOR_MB:
@@ -358,6 +371,8 @@ class ChatService:
         turn.conversation_id = chat_id
         turn.new_chat = new_title is not None
         turn.saved = True
+        if turn.onboarding and self.onboarding is not None:
+            self.onboarding.question_saved(turn.finished)
         return saved
 
     async def _announce_question(
@@ -368,22 +383,25 @@ class ChatService:
             handle = self._unsent.pop(file_id, None)
             if handle is not None:
                 handle.cancel()
-        turn.tlog.line("chat", "turn_start", {
+        start: dict[str, Any] = {
             "source": turn.source,
             "characters": len(turn.question),
             "conversation": chat_id,
             "new_chat": turn.new_chat,
             "waiting": turn.tlog.waiting,
-        })
-        await self._publish("chat.turn", {
+        }
+        if turn.onboarding:
+            start["onboarding"] = True
+        turn.tlog.line("chat", "turn_start", start)
+        await self.publish("chat.turn", {
             "turn_id": turn_id, "conversation_id": chat_id, "text": turn.question,
             "source": turn.source, "new_chat": turn.new_chat, "title": title,
             "files": files,
         })
         if self.active_id != chat_id:  # D5: a turn added moves the current chat
             self.active_id = chat_id
-            await self._publish("chat.active", {"conversation_id": chat_id})
-        await self._publish("chat.updated", {"conversation_id": chat_id})
+            await self.publish("chat.active", {"conversation_id": chat_id})
+        await self.publish("chat.updated", {"conversation_id": chat_id})
         await self.robot.announce(turn.tlog)
 
     async def listen(self, by: str, conversation_id: str | None = None) -> dict[str, Any]:
@@ -393,22 +411,25 @@ class ChatService:
         if self.robot.state == LISTENING and running is not None:
             self._end_question(running)
             return {"turn_id": running.turn_id, "conversation_id": running.conversation_id}
+        if by == BY_BUTTON:   # V7
+            conversation_id = self.target_for_unnamed_question()
+        self._check_welcome(conversation_id)
         turn_id = uuid.uuid4().hex
         self.robot.claim(turn_id, LISTENING)
         turn = _Turn(
             turn_id=turn_id, source=SOURCE_VOICE, question="", by=by,
             tlog=self.research.turn_log(turn_id), wants_speech=True,
+            onboarding=self._welcome_running(),
         )
         self._turn = turn
         try:
-            store = self._require_room()
+            store = self.require_room()
             if self.voice.io is None:
                 raise PeripheralUnavailableError("no microphone on this robot")
             turn.listener = self.voice.listener()
-            if by == BY_BUTTON:   # V7
-                conversation_id = self.target_for_unnamed_question()
-            elif (
-                conversation_id is not None
+            if (
+                by != BY_BUTTON
+                and conversation_id is not None
                 and await store.chat_title(conversation_id) is None
             ):
                 raise KeyError(f"unknown chat: {conversation_id}")
@@ -444,6 +465,10 @@ class ChatService:
         self.listen_stop(turn_id)
 
     async def button_stop(self, turn_id: str | None) -> None:
+        if turn_id is None:   # pressed while the robot was talking in its welcome
+            if self.onboarding is not None:
+                await self.onboarding.cancel("stopped_by_user")
+            return
         await self.stop_turn("stopped_by_user", turn_id, stopped_by=BY_BUTTON)
 
     async def stop_turn(
@@ -554,6 +579,7 @@ class ChatService:
 
     async def delete(self, chat_id: str) -> dict[str, Any]:
         store = self._require_available()
+        await self._cancel_welcome(chat_id)
         await self._stop_turn_in(chat_id)
         if not await store.delete_chat(chat_id):
             raise KeyError(f"unknown chat: {chat_id}")
@@ -565,8 +591,11 @@ class ChatService:
 
     async def delete_all(self) -> dict[str, Any]:
         store = self._require_available()
+        await self._cancel_welcome()
         await self.stop_turn("deleted", wait=True)
         count = await store.delete_all()
+        # Something started while the first stop was settling.
+        await self._cancel_welcome()
         await self.stop_turn("deleted", wait=True)
         await self._after_delete({"deleted": True}, clear=self.active_id is not None)
         return {"deleted": count}
@@ -581,7 +610,7 @@ class ChatService:
         if handle is not None:
             handle.cancel()
         if result["changed"]:
-            await self._publish("chat.file.deleted", {
+            await self.publish("chat.file.deleted", {
                 "id": file_id,
                 "conversation_id": result["conversation_id"],
                 "message_id": result["message_id"],
@@ -630,16 +659,19 @@ class ChatService:
     async def _after_delete(self, data: dict[str, Any], *, clear: bool) -> None:
         if clear:
             await self.clear_active()
-        await self._publish("chat.updated", data)
+        await self.publish("chat.updated", data)
 
     async def clear_active(self) -> None:
         """No current chat: the next unnamed question starts a new one."""
         if self.active_id is not None:
             self.active_id = None
-            await self._publish("chat.active", {"conversation_id": None})
+            await self.publish("chat.active", {"conversation_id": None})
 
     def target_for_unnamed_question(self) -> str | None:
-        """For the robot's button (D4, D4a, C11); None means a new chat."""
+        """For the robot's button (D4, D4a, C11); None means a new chat. During
+        the welcome it is the Welcome chat."""
+        if self.onboarding is not None and self.onboarding.running:
+            return self.onboarding.chat_id
         return target_for_unnamed_question(
             self.active_id, self.last_turn_end, time.monotonic()
         )
@@ -668,9 +700,60 @@ class ChatService:
             **await self.voice.facts(),
         }
 
+    # ---- the welcome ----
+
+    def _welcome_running(self) -> bool:
+        return self.onboarding is not None and self.onboarding.running
+
+    def _check_welcome(self, conversation_id: str | None) -> None:
+        if self.onboarding is not None:
+            self.onboarding.check_question(conversation_id)
+
+    async def _cancel_welcome(self, chat_id: str | None = None) -> None:
+        """Its chat is being deleted; without ``chat_id`` every chat is."""
+        welcome = self.onboarding
+        if welcome is not None and chat_id in (None, welcome.chat_id):
+            await welcome.cancel("deleted")
+
+    async def open_welcome(self, chat_id: str, title: str) -> None:
+        """Make the Welcome chat, and the current one."""
+        await self._require_available().create_chat(chat_id, title, time.time())
+        self.active_id = chat_id
+        await self.publish("chat.active", {"conversation_id": chat_id})
+        await self.publish("chat.updated", {"conversation_id": chat_id})
+
+    async def say_line(self, chat_id: str, text: str) -> None:
+        """Save and show one line of the welcome."""
+        turn_id = uuid.uuid4().hex
+        await self._require_available().add_message(
+            chat_id, turn_id, "assistant", text, SOURCE_ROUTINE, "done", time.time()
+        )
+        await self.publish("chat.said", {
+            "conversation_id": chat_id, "turn_id": turn_id, "text": text,
+        })
+        await self.publish("chat.updated", {"conversation_id": chat_id})
+
+    def turn_over(self) -> asyncio.Event | None:
+        """Set when the running turn has ended; None if none runs."""
+        return self._turn.finished if self._turn is not None else None
+
+    def welcome_turn_id(self) -> str | None:
+        turn = self._turn
+        return turn.turn_id if turn is not None and turn.onboarding else None
+
+    async def stop_welcome_turn(self, turn_id: str) -> None:
+        """The welcome was skipped, or its console went away (S8-29)."""
+        await self.stop_turn("stopped_by_user", turn_id, stopped_by=SOURCE_CONSOLE)
+
+    def welcome_ended(self) -> None:
+        """The button's 1-hour rule counts from here (S8-06)."""
+        self.last_turn_end = time.monotonic()
+
     # ---- the waiting routine ----
 
     def _start_waiting(self, turn: _Turn) -> None:
+        if turn.onboarding:   # S8-04
+            return
         if self.waiting is not None and turn.tlog.waiting and turn.stop_reason is None:
             self.routines.start(self.waiting, turn.turn_id, turn.tlog)
 
@@ -726,7 +809,7 @@ class ChatService:
             return
         self.robot.set_state(THINKING)
         try:
-            await self._publish("chat.listen.done", {"turn_id": turn.turn_id, "outcome": outcome})
+            await self.publish("chat.listen.done", {"turn_id": turn.turn_id, "outcome": outcome})
             await self._announce_question(turn, *question)
         finally:
             await self._run_turn(turn)
@@ -748,7 +831,7 @@ class ChatService:
             "by": turn.by, "conversation_id": turn.conversation_id, "unmuted": unmuted,
         })
         await self.robot.announce(turn.tlog)
-        await self._publish("chat.listening", {
+        await self.publish("chat.listening", {
             "turn_id": turn.turn_id, "conversation_id": turn.conversation_id, "by": turn.by,
         })
         try:
@@ -818,7 +901,7 @@ class ChatService:
         if reason:
             done["reason"] = reason
         try:
-            await self._publish("chat.listen.done", done)
+            await self.publish("chat.listen.done", done)
             await self.robot.announce(turn.tlog)
             if outcome == "nothing":
                 await self.robot.blink()
@@ -871,7 +954,7 @@ class ChatService:
             # Returns at once: the first sound doesn't wait for the routine.
             self.routines.end("first_sound", turn.turn_id)
             turn.tlog.line("speak", "robot_speech_start")
-            await self._publish("robot_speech.started", {"turn_id": turn.turn_id})
+            await self.publish("robot_speech.started", {"turn_id": turn.turn_id})
             await self.robot.announce(turn.tlog)
 
         def _sentence(
@@ -892,7 +975,7 @@ class ChatService:
                 done = {"turn_id": turn.turn_id, "outcome": result.outcome}
                 if result.reason is not None:
                     done["reason"] = result.reason
-                await self._publish("robot_speech.done", done)
+                await self.publish("robot_speech.done", done)
             if not turn.written and turn.stop_reason is None and self.robot.state == SPEAKING:
                 self.robot.set_state(THINKING)   # it failed; the model writes on
                 if result.started:
@@ -1045,7 +1128,7 @@ class ChatService:
         index = turn.next_index
         turn.next_index += 1
         turn.sent += text
-        await self._publish("chat.delta", {"turn_id": turn.turn_id, "index": index, "text": text})
+        await self.publish("chat.delta", {"turn_id": turn.turn_id, "index": index, "text": text})
         self._text_shown(turn, first=index == 0)
         if self.store is not None and turn.answer_id is not None:
             await self.store.set_text(turn.answer_id, turn.sent)
@@ -1092,8 +1175,8 @@ class ChatService:
                 speaker.finish()
                 speaking = not speaker.over
                 if speaking:
-                    await self._publish("chat.done", done)
-                    await self._publish("chat.updated", updated)
+                    await self.publish("chat.done", done)
+                    await self.publish("chat.updated", updated)
                     await speaker.wait()
         except Exception:
             log.exception("chat turn %s: waiting for the speech failed", turn.turn_id)
@@ -1117,10 +1200,10 @@ class ChatService:
         self.robot.set_idle()  # free before the turn's last events go out
         try:
             if not speaking:
-                await self._publish("chat.done", done)
+                await self.publish("chat.done", done)
             await self.robot.announce(turn.tlog)
             if not speaking:
-                await self._publish("chat.updated", updated)
+                await self.publish("chat.updated", updated)
         finally:
             turn.finished.set()
 

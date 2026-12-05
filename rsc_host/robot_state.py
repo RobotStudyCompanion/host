@@ -1,9 +1,10 @@
 """The robot's one state, and the one owner of the arcade button (B1).
 
-``idle``, ``listening``, ``transcribing``, ``thinking``, ``speaking`` (V20). A
-typed question goes ``idle`` to ``thinking``; a spoken one starts with
-``listening``. ``speaking`` runs from the first sound to the last (V15). Busy
-(C1) means "not idle".
+``idle``, ``listening``, ``transcribing``, ``thinking``, ``speaking`` (V20) and
+``welcome`` (step 8: the robot talks in its welcome; there is no turn). A typed
+question goes ``idle`` to ``thinking``; a spoken one starts with ``listening``.
+``speaking`` runs from the first sound to the last (V15). Busy (C1) means "not
+idle".
 
 :meth:`RobotState.claim` is synchronous and raises at once when busy, so a
 handler that calls it as its first statement can't race another one (the same
@@ -16,7 +17,8 @@ press means is fixed by the state it arrived in:
 
 * ``idle``: listen, at once.
 * ``listening``: short ends the question, held cancels it.
-* otherwise: short is ignored with the busy cue, held stops the answer.
+* otherwise: short is ignored with the busy cue, held stops the answer, or in
+  ``welcome`` cancels the welcome.
 
 A held press acts after :data:`HOLD_S`, with the finger still down; a short one
 acts at the release (Kevin, 2 Dec).
@@ -49,9 +51,13 @@ LISTENING = "listening"
 TRANSCRIBING = "transcribing"
 THINKING = "thinking"
 SPEAKING = "speaking"
+WELCOME = "welcome"
 
 #: The states in which the voice turn owns the speaker and microphone (V9).
 VOICE_STATES = frozenset({LISTENING, TRANSCRIBING, SPEAKING})
+
+#: The busy message while the robot gives its welcome (S8-15).
+WELCOME_MESSAGE = "The robot is welcoming a new user"
 
 HOLD_S = 1.0  # V6a
 
@@ -92,14 +98,21 @@ class RobotState:
         """The voice turn owns the speaker and microphone (V9)."""
         return self.state in VOICE_STATES
 
-    def claim(self, turn_id: str, state: str = THINKING) -> None:
+    def audio_held(self) -> bool:
+        """The audio guard: a voice turn, or the welcome."""
+        return self.state in VOICE_STATES or self.state == WELCOME
+
+    def busy_message(self) -> str:
+        return WELCOME_MESSAGE if self.state == WELCOME else BUSY_MESSAGE
+
+    def claim(self, turn_id: str | None, state: str = THINKING) -> None:
         """Take the robot for a turn, or raise ``PeripheralBusyError``.
 
         Synchronous on purpose: nothing can run between the check and the set.
         Publishes nothing; :meth:`announce` does, once the turn is accepted.
         """
         if self.state != IDLE:
-            raise PeripheralBusyError(BUSY_MESSAGE)
+            raise PeripheralBusyError(self.busy_message())
         self.state = state
         self.turn_id = turn_id
 

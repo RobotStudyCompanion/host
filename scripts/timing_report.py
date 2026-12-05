@@ -53,6 +53,9 @@ don't apply. So has a turn without the waiting routine, in its two columns. A
 spoken answer that failed or was stopped before its first sound has no sound
 columns.
 
+The welcome's question (``onboarding: true`` on its ``turn_start``) is left out, of
+the table and of the CSV. How many were left out is printed on stderr.
+
 Samples come once a second, so a turn shorter than that may fall between two;
 "during the turn" therefore includes the sample just before it starts and just
 after it ends (up to 1 s either side).
@@ -143,6 +146,11 @@ def _between(a: dict | None, b: dict | None) -> float | None:
     return b["seconds"] - a["seconds"]
 
 
+def is_welcome(line: dict[str, Any]) -> bool:
+    """A ``turn_start`` of the welcome's question."""
+    return line.get("event") == "turn_start" and line.get("data", {}).get("onboarding") is True
+
+
 def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     turns: dict[tuple[Any, str], dict[str, dict]] = {}
     order: list[tuple[Any, str]] = []
@@ -176,6 +184,8 @@ def build_rows(lines: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
         llm_end, end = t.get("llm_end"), t.get("turn_end")
         if start is None:
             continue  # the log began mid-turn
+        if is_welcome(start):
+            continue
         submit = t.get("user_speech_end", start)
         text = t.get("stt_end")
         sound, last = t.get("robot_speech_start"), t.get("robot_speech_end")
@@ -256,7 +266,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("logs", nargs="+", help="log files, or folders of *.jsonl")
     parser.add_argument("--csv", action="store_true", help="comma-separated, for a spreadsheet")
     args = parser.parse_args(argv)
-    rows = build_rows(read_lines(args.logs))
+    lines = list(read_lines(args.logs))
+    rows = build_rows(lines)
+    left_out = sum(map(is_welcome, lines))
     if args.csv:
         writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS)
         writer.writeheader()
@@ -264,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print_table(rows)
         print(f"\n{len(rows)} turn(s)", file=sys.stderr)
+    if left_out:
+        print(f"{left_out} welcome question(s) left out", file=sys.stderr)
     return 0
 
 

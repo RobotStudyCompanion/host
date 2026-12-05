@@ -18,7 +18,8 @@ Each connection still authenticates on handshake (bearer token via
 ``Sec-WebSocket-Protocol``). Path routing happens after auth.
 
 When a control connection ends, however it ended, whatever it left moving is
-stopped: see :mod:`rsc_host.motion`.
+stopped: see :mod:`rsc_host.motion`. Then ``on_close`` hears of it: the welcome
+that connection started is cancelled.
 """
 from __future__ import annotations
 
@@ -84,6 +85,7 @@ class Server:
         auth: TokenAuth,
         *,
         motion: MotionOwners,
+        on_close: Callable[[Owner], Awaitable[None]] | None = None,
         bind: str = "127.0.0.1",
         port: int = 8765,
         ssl_context: ssl.SSLContext | None = None,
@@ -100,6 +102,7 @@ class Server:
         # Required: it must be the table the verb handlers record into, or
         # closing a connection would stop nothing.
         self._motion = motion
+        self._on_close = on_close
         self._ping_interval = ping_interval
         self._ping_timeout = ping_timeout
         self._close_timeout = close_timeout
@@ -281,7 +284,7 @@ class Server:
         owner.closed = True
         # Now, rather than after the cancel below: a command that is slow to
         # cancel must not keep a flipper turning.
-        await self._motion.stop_owned(owner, self._dispatcher)
+        await self._let_go(owner)
 
         tasks = (rx_task, tx_task, closed_task)
         for task in tasks:
@@ -291,11 +294,24 @@ class Server:
         # Again, once rx has really finished. The command it was running may have
         # recorded a part after the pass above, or swallowed its cancellation
         # and gone on to move something. Nothing can start motion from here on.
-        await self._motion.stop_owned(owner, self._dispatcher)
+        await self._let_go(owner)
 
         for result in results:
             if isinstance(result, Exception) and not isinstance(result, ConnectionClosed):
                 log.error("connection task failed", exc_info=result)
+
+    async def _let_go(self, owner: Owner) -> None:
+        await asyncio.gather(
+            self._motion.stop_owned(owner, self._dispatcher), self._tell_closed(owner)
+        )
+
+    async def _tell_closed(self, owner: Owner) -> None:
+        if self._on_close is None:
+            return
+        try:
+            await self._on_close(owner)
+        except Exception:
+            log.exception("cleanup after %s failed", owner.name)
 
     async def _rx_loop(self, ws: ServerConnection, owner: Owner) -> None:
         """Read messages, dispatch, send Acks. Never exits on client-side errors."""

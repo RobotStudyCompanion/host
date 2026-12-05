@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
 from rsc_host.events import EventBus
@@ -206,6 +207,9 @@ class CydBridge:
         self._supports_push: bool | None = None
         self._probe_reply: asyncio.Future[str] | None = None
         self._screen = ScreenState()
+        #: Told each face a console chose with ``cyd.mood``. Not the faces the
+        #: screen shows by itself.
+        self.on_mood: Callable[[str], None] | None = None
 
     async def start(self) -> None:
         """Kick off the reader loop. Backend must already be started."""
@@ -493,6 +497,8 @@ class CydBridge:
         line = serial_name if value is None else f"{serial_name}:{value}"
         await self._backend.write_line(line)
         await self._record_sent(verb, value)
+        if verb == "cyd.mood" and value is not None and self.on_mood is not None:
+            self.on_mood(value)
         return value
 
     async def _record_sent(self, verb: str, value: str | None) -> None:
