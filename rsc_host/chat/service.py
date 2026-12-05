@@ -1,4 +1,4 @@
-"""Chat: the seven verbs, the turn, and its events (step 3).
+"""Chat: the verbs, the turn, and its events (step 3), and files (step 4).
 
 One answer at a time for the whole robot (C1). ``chat.send`` claims the robot
 as its first, synchronous statement (:meth:`RobotState.claim`), saves the
@@ -16,6 +16,12 @@ Stopping (``chat.stop``, a delete, a power-off, the daemon stopping) cuts the
 socket to Ollama at once, also while the model is still loading or reading the
 prompt (REVIEW-2 CH1). Only a last line with ``done: true`` means ``done``
 (CH2).
+
+**Files (step 4).** ``/files/upload`` stores a file through
+:meth:`ChatService.add_upload`; ``chat.send`` names it in ``file_ids``. Each
+unsent file has a timer that deletes it after an hour (FB1), and every start
+deletes what's left. The prompt carries the chat's pinned file
+(:meth:`ChatStore.pinned`, :mod:`rsc_host.chat.files`).
 """
 from __future__ import annotations
 
@@ -31,6 +37,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from rsc_host.chat.export import remove_leftovers
+from rsc_host.chat.files import (
+    MAX_FILES_PER_QUESTION,
+    READ_CHARS,
+    UNSENT_TTL_S,
+    examine,
+    pin_message,
+    pinned_summary,
+)
 from rsc_host.chat.history import (
     CHARS_PER_TOKEN,
     build_messages,
@@ -97,6 +112,7 @@ class _Turn:
     source: str
     question: str
     tlog: TurnLog
+    file_ids: list[str] = field(default_factory=list)
     conversation_id: str | None = None
     new_chat: bool = False
     stream: ChatStream | None = None
@@ -158,6 +174,7 @@ class ChatService:
         self._warm_task: asyncio.Task[None] | None = None
         self._warm_stream: ChatStream | None = None
         self._system_task: asyncio.Task[None] | None = None
+        self._unsent: dict[str, asyncio.TimerHandle] = {}   # FB1's one-hour timers
 
     # ---- lifecycle ----
 
@@ -174,14 +191,29 @@ class ChatService:
                 self.store = store
                 self.available = True
                 self.reason = None
+                await self._clean_at_start(store)
         if not self.available:
             log.warning("chat is unavailable: %s", self.reason)
         loop = asyncio.get_running_loop()
         self._system_task = loop.create_task(self._watch_system())
         self._warm_task = loop.create_task(self._warm_loop())
 
+    async def _clean_at_start(self, store: ChatStore) -> None:
+        """FB1: no unsent file outlives a start; nor does an export's leftover."""
+        try:
+            removed = await store.delete_unsent()
+            if removed:
+                log.info("deleted %d unsent file(s) at start", removed)
+        except Exception:
+            log.exception("unsent files could not be deleted at start")
+        if self._directory is not None:
+            remove_leftovers(self._directory)
+
     async def stop(self) -> None:
         """Stop first on shutdown: cuts Ollama, ends the turn (``restart``)."""
+        for handle in self._unsent.values():
+            handle.cancel()
+        self._unsent.clear()
         await self.stop_turn("restart", wait=True)
         for task in (self._warm_task, self._system_task):
             if task is not None:
@@ -212,6 +244,15 @@ class ChatService:
             raise PeripheralUnavailableError(self.reason or "chat is unavailable")
         return self.store
 
+    @property
+    def directory(self) -> Path | None:
+        """The state folder (``chats.db``, ``logs/``), None without one."""
+        return self._directory
+
+    @property
+    def startup_count(self) -> int | None:
+        return self._startup_count
+
     def free_mb(self) -> int | None:
         return free_mb(self._directory)
 
@@ -221,12 +262,14 @@ class ChatService:
 
     # ---- the verbs ----
 
-    async def send(self, text: str, conversation_id: str | None) -> dict[str, Any]:
+    async def send(
+        self, text: str, conversation_id: str | None, file_ids: list[str] | None = None
+    ) -> dict[str, Any]:
         turn_id = uuid.uuid4().hex
         self.robot.claim(turn_id)  # first statement: raises "The robot is answering"
         turn = _Turn(
             turn_id=turn_id, source=SOURCE_CONSOLE, question=text,
-            tlog=self.research.turn_log(turn_id),
+            tlog=self.research.turn_log(turn_id), file_ids=list(file_ids or []),
         )
         self._turn = turn
         try:
@@ -240,13 +283,14 @@ class ChatService:
             else:
                 chat_id, new_title = conversation_id, None
             try:
-                title = await store.add_question(
-                    chat_id, new_title, turn_id, text, turn.source, now
+                saved = await store.add_question(
+                    chat_id, new_title, turn_id, text, turn.source, now, turn.file_ids
                 )
             except StorageFullError as exc:
                 raise PeripheralUnavailableError(STORAGE_FULL) from exc
-            if title is None:
+            if saved is None:
                 raise KeyError(f"unknown chat: {conversation_id}")
+            title, files = saved
         except BaseException:
             self._turn = None
             self.robot.set_idle()
@@ -255,6 +299,10 @@ class ChatService:
 
         turn.conversation_id = chat_id
         turn.new_chat = new_title is not None
+        for file_id in turn.file_ids:
+            handle = self._unsent.pop(file_id, None)
+            if handle is not None:
+                handle.cancel()
         turn.tlog.line("chat", "turn_start", {
             "source": turn.source,
             "characters": len(text),
@@ -265,6 +313,7 @@ class ChatService:
         await self._publish("chat.turn", {
             "turn_id": turn_id, "conversation_id": chat_id, "text": text,
             "source": turn.source, "new_chat": turn.new_chat, "title": title,
+            "files": files,
         })
         if self.active_id != chat_id:  # D5: a turn added moves the current chat
             self.active_id = chat_id
@@ -317,6 +366,16 @@ class ChatService:
             out["reason"] = self.reason
         return out
 
+    async def status_with_pin(self) -> dict[str, Any]:
+        """``chat.status``: :meth:`status` and the current chat's ``pinned``."""
+        out = self.status()
+        out["pinned"] = None
+        if self.available and self.store is not None and self.active_id is not None:
+            out["pinned"] = pinned_summary(
+                await self.store.pinned(self.active_id, with_text=False)
+            )
+        return out
+
     async def list_chats(self) -> dict[str, Any]:
         store = self._require_available()
         return {"chats": await store.list_chats(LIST_LIMIT), "active_id": self.active_id}
@@ -342,11 +401,12 @@ class ChatService:
                         "id": turn.answer_id, "turn_id": turn.turn_id, "role": "assistant",
                         "text": turn.sent, "status": "streaming", "source": turn.source,
                         "created_at": turn.answer_created_at, "truncated": False,
-                        "reason": None,
+                        "reason": None, "files": [],
                     })
+        pinned = pinned_summary(await store.pinned(chat_id, with_text=False))
         return {
             "id": chat_id, "title": page["title"], "messages": messages,
-            "more": page["more"], "streaming": streaming,
+            "more": page["more"], "streaming": streaming, "pinned": pinned,
         }
 
     async def delete(self, chat_id: str) -> dict[str, Any]:
@@ -367,6 +427,57 @@ class ChatService:
         await self.stop_turn("deleted", wait=True)
         await self._after_delete({"deleted": True}, clear=self.active_id is not None)
         return {"deleted": count}
+
+    async def delete_file(self, file_id: str) -> dict[str, Any]:
+        """``chat.file.delete`` (FB6): a sent file keeps its name and size."""
+        store = self._require_available()
+        result = await store.delete_file(file_id)
+        if result is None:
+            raise KeyError(f"unknown file: {file_id}")
+        handle = self._unsent.pop(file_id, None)
+        if handle is not None:
+            handle.cancel()
+        if result["changed"]:
+            await self._publish("chat.file.deleted", {
+                "id": file_id,
+                "conversation_id": result["conversation_id"],
+                "message_id": result["message_id"],
+            })
+        return {"deleted": True}
+
+    async def add_upload(self, name: str, mime: str, data: bytes) -> dict[str, Any]:
+        """``/files/upload``'s store step: an unsent file, deleted in an hour
+        unless ``chat.send`` names it. Raises ``PeripheralUnavailableError``
+        when chat isn't running and :class:`StorageFullError` when SQLite is."""
+        store = self._require_available()
+        loop = asyncio.get_running_loop()
+        readable, chars = await loop.run_in_executor(None, examine, name, data)
+        file_id = uuid.uuid4().hex
+        await store.add_file(file_id, name, mime, data, readable, chars, time.time())
+        self._unsent[file_id] = loop.call_later(
+            UNSENT_TTL_S, lambda: self._spawn(self._expire(file_id))
+        )
+        self.research.log("file", "upload", data={  # FE5: never the name or text
+            "size": len(data), "readable": readable,
+            "read_chars": min(chars, READ_CHARS) if readable else 0,
+        })
+        return {"id": file_id, "name": name, "mime": mime, "size": len(data),
+                "readable": readable}
+
+    async def _expire(self, file_id: str) -> None:
+        self._unsent.pop(file_id, None)
+        store = self.store
+        if store is None:
+            return
+        try:
+            if await store.delete_unsent(file_id):
+                log.info("deleted an unsent file after %.0f s", UNSENT_TTL_S)
+        except Exception:
+            log.exception("an unsent file could not be deleted")
+
+    def research_on(self) -> bool:
+        """FE2: an export needs measuring or waiting on."""
+        return self.research.measure or self.research.waiting
 
     async def _stop_turn_in(self, chat_id: str) -> None:
         turn = self._turn
@@ -434,13 +545,17 @@ class ChatService:
         store = self.store
         assert store is not None and turn.conversation_id is not None
         turns = await store.finished_turns(turn.conversation_id)
-        messages = build_messages(self.settings.effective_prompt, turns, turn.question)
+        pinned = await store.pinned(turn.conversation_id, with_text=True)
+        messages = build_messages(
+            self.settings.effective_prompt, turns, turn.question, pin=pin_message(pinned)
+        )
         characters = sum(len(m["content"]) for m in messages)
         turn.tlog.line("llm", "llm_request", {
             "messages": len(messages),
             "characters": characters,
             "estimated_tokens": round(characters / CHARS_PER_TOKEN),
-            "window_turns": (len(messages) - 2) // 2,
+            "window_turns": sum(1 for m in messages if m["role"] == "assistant"),
+            "file_characters": sum(f.read_chars for f in pinned),
         })
         stream = self.llm.chat(messages)
         turn.stream = stream
@@ -652,6 +767,7 @@ class ChatService:
 class _SendArgs(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
     conversation_id: str | None = None
+    file_ids: list[str] = Field(default_factory=list, max_length=MAX_FILES_PER_QUESTION)
 
     @field_validator("text")
     @classmethod
@@ -689,7 +805,7 @@ class _EmptyArgs(BaseModel):
 def register_chat_verbs(dispatcher: Dispatcher, chat: ChatService) -> None:
     @dispatcher.verb("chat.send", args_model=_SendArgs)
     async def _chat_send(args: _SendArgs) -> dict:
-        return await chat.send(args.text, args.conversation_id)
+        return await chat.send(args.text, args.conversation_id, args.file_ids)
 
     @dispatcher.verb("chat.stop", args_model=_StopArgs)
     async def _chat_stop(args: _StopArgs) -> dict:
@@ -700,7 +816,7 @@ def register_chat_verbs(dispatcher: Dispatcher, chat: ChatService) -> None:
 
     @dispatcher.verb("chat.status", args_model=_EmptyArgs)
     async def _chat_status(_args: _EmptyArgs) -> dict:
-        return chat.status()
+        return await chat.status_with_pin()
 
     @dispatcher.verb("chat.list", args_model=_EmptyArgs)
     async def _chat_list(_args: _EmptyArgs) -> dict:
@@ -719,6 +835,10 @@ def register_chat_verbs(dispatcher: Dispatcher, chat: ChatService) -> None:
         if not args.confirm:
             raise ValueError("chat.delete_all requires confirm:true")
         return await chat.delete_all()
+
+    @dispatcher.verb("chat.file.delete", args_model=_DeleteArgs)
+    async def _chat_file_delete(args: _DeleteArgs) -> dict:
+        return await chat.delete_file(args.id)
 
     @dispatcher.verb("llm.status", args_model=_EmptyArgs)
     async def _llm_status(_args: _EmptyArgs) -> dict:

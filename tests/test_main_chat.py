@@ -95,6 +95,30 @@ async def test_daemon_poweroff_and_shutdown_during_turn(tmp_path, monkeypatch) -
             assert "chat.send" in status["verbs"] and "research.set" in status["verbs"]
             assert (await client.cmd("chat.status"))["result"]["startup_count"] == 1
 
+            # Step 4: _run registers /files/upload and /files/download, behind the token.
+            assert "chat.file.delete" in status["verbs"]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}/files/upload", subprotocols=["bearer", TOKEN]
+            ) as up:
+                await up.send(json.dumps({"name": "a.txt", "mime": "text/plain", "size": 3}))
+                await up.send(b"abc")
+                uploaded = json.loads(await up.recv())
+            assert uploaded["ok"] is True and uploaded["file"]["readable"] is True
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}/files/download", subprotocols=["bearer", TOKEN]
+            ) as down:
+                await down.send(json.dumps({"id": uploaded["file"]["id"]}))
+                assert json.loads(await down.recv())["size"] == 3
+                assert await down.recv() == b"abc"
+            try:
+                await websockets.connect(
+                    f"ws://127.0.0.1:{port}/files/upload", subprotocols=["bearer", "wrong"]
+                )
+            except websockets.InvalidStatus as exc:
+                assert exc.response.status_code == 401
+            else:
+                raise AssertionError("a wrong token was let in")
+
             # robot.stop_all stops the answer too: _run wires stop_answer.
             fake.mode = "stall"
             zeroth = (await client.cmd("chat.send", text="Zero?"))["result"]

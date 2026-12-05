@@ -58,6 +58,9 @@ class ErrorCode(str, Enum):
     INTERNAL_ERROR = "INTERNAL_ERROR"
     """Unexpected exception in the handler. Detail is in the host logs, not the wire."""
 
+    BAD_FILE = "BAD_FILE"
+    """``chat.send`` named an unknown, already sent or repeated file (step 4)."""
+
 
 class Cmd(BaseModel):
     """A command from a client to the host."""
