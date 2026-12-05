@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -107,6 +108,9 @@ class Peripherals:
     # power.LogindPower on the Pi, power.FakePower on the fake backend.
     power: power.LogindPower | power.FakePower
     cyd_control_task: asyncio.Task | None = None
+    # Stops a running answer for robot.stop_all; True if one was running.
+    # Chat starts after the peripherals, so __main__ sets this once it has.
+    stop_answer: Callable[[], Awaitable[bool]] | None = None
 
     async def stop(self) -> None:
         """Stop peripherals in reverse order of construction, then backends.
@@ -608,9 +612,10 @@ async def setup(
     servo_cfg = servo_settings or ServoSettings()
     ring_cfg = ring_settings or RingSettings()
     serial_cfg = serial_settings or SerialSettings()
-    # Durable user settings. Constructed here rather than passed down from
-    # __main__ so the fake backend gets one too — a laptop dev session should
-    # exercise the same persistence path the robot uses.
+    # Durable user settings. __main__ passes the daemon's one store (chat,
+    # settings and research mode share it); a test rig without one gets its
+    # own, so the fake backend exercises the same persistence path the robot
+    # uses.
     store = state if state is not None else StateStore()
 
     if pinout is None:
@@ -792,6 +797,9 @@ async def setup(
     async def _ring_status_handler(_args: _EmptyArgs) -> dict:
         status = dict(ring_be.status())
         status["current_mode"] = ring.current_mode
+        # So a console that connects late can show the colour, not only the
+        # mode (step 3c, RC4).
+        status["current_params"] = ring.current_params
         return status
 
     @dispatcher.verb("button_led", args_model=_ButtonLedArgs)
@@ -1262,7 +1270,7 @@ async def setup(
         name="cyd-control",
     )
 
-    return Peripherals(
+    peripherals = Peripherals(
         servo_backend=servo_be,
         ring_backend=ring_be,
         gpio_in_backend=gpio_in_be,
@@ -1281,3 +1289,87 @@ async def setup(
         power=power_ctl,
         cyd_control_task=control_task,
     )
+
+    # ---- Stop everything ----
+
+    async def _stop_all() -> list[str]:
+        """Stop everything that moves, lights, plays, records or answers.
+
+        Each part goes through its usual stop path, so it publishes its usual
+        event and motion ownership is cleared. A part that fails is logged and
+        the rest still stop. Volume, mute, mic mute, the face and the screen
+        are left alone. Returns the parts that were running, in this order.
+        """
+        stopped: list[str] = []
+
+        async def _part(name: str, stop: Callable[[], Awaitable[bool]]) -> None:
+            try:
+                if await stop():
+                    stopped.append(name)
+            except Exception:
+                log.exception("robot.stop_all: stopping %s failed", name)
+
+        async def _flippers() -> bool:
+            # One at a time, so one that fails can't leave another turning.
+            ran = False
+            for flipper in flippers.values():
+                moving = flipper.moving
+                try:
+                    await _stop_flipper(flipper)
+                except Exception:
+                    log.exception("robot.stop_all: stopping flipper %s failed", flipper.id)
+                    continue
+                ran = ran or moving
+            return ran
+
+        async def _holds() -> bool:
+            with motion.hold_stopped(None):
+                released = await servo_be.release_hold()
+            return bool(released.get("released"))
+
+        async def _chat() -> bool:
+            stop_answer = peripherals.stop_answer
+            return stop_answer is not None and await stop_answer()
+
+        async def _playback() -> bool:
+            playing = audio.is_playing
+            await audio.stop_play()
+            return playing
+
+        async def _capture() -> bool:
+            capturing = audio.is_capturing
+            await audio.stop_capture()
+            return capturing
+
+        async def _ring() -> bool:
+            # Through ring.mode, not ring.off: only ring.mode publishes, and
+            # every console must see the ring go dark (Kevin, 21 Nov).
+            if ring.current_mode in (None, "off"):
+                return False
+            await ring.set_mode("off")
+            return True
+
+        async def _button_led() -> bool:
+            if button_led.current_mode == "off":
+                return False
+            await button_led.set_mode("off")
+            return True
+
+        # Holds before flippers: stopping a flipper also ends its servo's
+        # hold, which would hide that one was running.
+        await _part("holds", _holds)
+        await _part("flippers", _flippers)
+        await _part("chat", _chat)
+        await _part("playback", _playback)
+        await _part("capture", _capture)
+        await _part("ring", _ring)
+        await _part("button_led", _button_led)
+        order = ("flippers", "holds", "chat", "playback", "capture", "ring", "button_led")
+        return [name for name in order if name in stopped]
+
+    @dispatcher.verb("robot.stop_all", args_model=_EmptyArgs)
+    async def _robot_stop_all(_args: _EmptyArgs) -> dict:
+        """Stop all (step 3c, RV7/RV9): never fails; the parts that were running."""
+        return {"stopped": await _stop_all()}
+
+    return peripherals

@@ -120,6 +120,19 @@ talks to `rsc-ring.service`. `auto` tries the helper and falls back to off.
 | `RSC_HOST_SERIAL_BAUD` | `115200` | |
 | `RSC_HOST_SERIAL_REQUIRED` | `false` | When false, a missing panel logs and continues |
 
+## Chat
+
+| Variable | Default | Notes |
+|---|---|---|
+| `RSC_HOST_OLLAMA_URL` | `http://127.0.0.1:11434` | Where Ollama listens. `http://` or `https://` |
+| `RSC_HOST_CHAT_MODEL` | `qwen3:1.7b` | The one chat model. It must already be pulled (`ollama pull`): the daemon never downloads it, and a missing model ends each answer with reason `model_missing`. `qwen3:0.6b` is the lighter choice if 1.7b proves too slow. `provision-pi.sh` sets it to the model it pulled, in the drop-in `rsc-host@<user>.service.d/model.conf` |
+
+Every request uses the same options (`think: false`, `keep_alive: -1`,
+`num_ctx: 2048`, `num_predict: 200`), so they are not settings: a different
+`num_ctx` would make Ollama reload the model. Chats are saved in
+`<state folder>/chats.db` and the research log in `<state folder>/logs/`.
+Without a writable state folder, chat doesn't start and `chat.status` says why.
+
 ## A minimal robot unit
 
 ```ini

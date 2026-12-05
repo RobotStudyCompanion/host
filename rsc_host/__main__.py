@@ -15,14 +15,20 @@ from pydantic import BaseModel
 from rsc_host import __version__
 from rsc_host.audio_endpoints import build_audio_in_handler, build_audio_out_handler
 from rsc_host.auth import TokenAuth
+from rsc_host.chat import ChatServices, start_services
 from rsc_host.config import Config, load_from_env
 from rsc_host.discovery import DiscoveryInfo, ServiceAdvertiser, resolve_robot_name
 from rsc_host.dispatch import default_dispatcher, verb
 from rsc_host.events import default_bus
 from rsc_host.peripherals.registry import setup as setup_peripherals
 from rsc_host.server import Server, build_ssl_context
+from rsc_host.state import StateStore, bump_startup_count
 
 log = logging.getLogger(__name__)
+
+#: Raised by one at every start (``startup_count.json``); None without a
+#: writable state folder. Set by :func:`_run`.
+_startup_count: int | None = None
 
 
 # ---- Baseline verbs ----
@@ -37,11 +43,13 @@ class _EmptyArgs(BaseModel):
 
 @verb("status", args_model=_EmptyArgs)
 async def _status(_args: _EmptyArgs) -> dict:
-    """Return daemon version, registered verbs, and subscriber count."""
+    """Return daemon version, registered verbs, subscriber count, and the
+    start counter (a console that sees it change knows the daemon restarted)."""
     return {
         "version": __version__,
         "verbs": default_dispatcher.registered_verbs(),
         "subscribers": default_bus.subscriber_count(),
+        "startup_count": _startup_count,
     }
 
 
@@ -84,7 +92,10 @@ def _configure_logging(level: str) -> None:
     )
 
 
-async def _run(config: Config) -> None:
+async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None:
+    """Run the daemon until SIGINT/SIGTERM, or until ``shutdown`` is set
+    (tests pass their own event)."""
+    global _startup_count
     auth = TokenAuth(config.token)
     ssl_ctx = None
     if config.tls_enabled:
@@ -113,6 +124,12 @@ async def _run(config: Config) -> None:
         config.servo.idle_ms,
     )
 
+    # One state store for everything that persists: the peripherals'
+    # settings, the start counter, chat, settings and research mode.
+    store = StateStore()
+    _startup_count = bump_startup_count(store)
+    log.info("startup_count %s", _startup_count)
+
     # Boot peripherals BEFORE the server, so verbs are registered and the
     # arcade button's edge callback is live before any client can connect.
     peripherals = await setup_peripherals(
@@ -122,7 +139,22 @@ async def _run(config: Config) -> None:
         servo_settings=config.servo,
         ring_settings=config.ring,
         serial_settings=config.serial,
+        state=store,
     )
+
+    # Chat after the peripherals, failing soft: the robot still works without.
+    services: ChatServices | None = None
+    try:
+        services = await start_services(
+            default_dispatcher, default_bus, store,
+            chat_settings=config.chat,
+            startup_count=_startup_count,
+        )
+    except Exception:
+        log.exception("chat could not start; the rest of the daemon runs without it")
+    else:
+        # robot.stop_all (registered by setup) stops a running answer too.
+        peripherals.stop_answer = services.stop_answer
 
     server = Server(
         dispatcher=default_dispatcher,
@@ -139,7 +171,8 @@ async def _run(config: Config) -> None:
     server.add_path_handler("/audio/out", build_audio_out_handler(peripherals.audio))
     server.add_path_handler("/audio/in", build_audio_in_handler(peripherals.audio))
 
-    shutdown = asyncio.Event()
+    if shutdown is None:
+        shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -166,6 +199,10 @@ async def _run(config: Config) -> None:
         await shutdown.wait()
     finally:
         log.info("shutdown requested; stopping")
+        # Chat first: it cuts the socket to Ollama, so a running answer can't
+        # hold the process past the unit's TimeoutStopSec (REVIEW-2 X13).
+        if services is not None:
+            await services.stop()
         if advertiser is not None:
             await advertiser.stop()
         await server.stop()

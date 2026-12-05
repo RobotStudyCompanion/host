@@ -129,7 +129,7 @@ Unknown codes should be treated as `INTERNAL_ERROR` for forward compatibility.
 | Verb | Args | Result |
 |---|---|---|
 | `ping` |, | `{"pong": true}` |
-| `status` |, | `{"version", "verbs", "subscribers"}` |
+| `status` |, | `{"version", "verbs", "subscribers", "startup_count"}` |
 | `events.history` | `{"since_seq"?, "limit"?, "topic"?}` | `{"events": [...], "latest_seq"}` |
 | `peripherals.status` |, | Full snapshot; see below |
 
@@ -150,6 +150,10 @@ Unknown codes should be treated as `INTERNAL_ERROR` for forward compatibility.
   "pinout": {...}
 }
 ```
+
+`startup_count` goes up by one every time the daemon starts (kept in the state
+folder, `startup_count.json`). A console that sees it change knows the daemon
+restarted. It is `null` when there is no writable state folder.
 
 `backend` distinguishes a real robot from `"fake"`. `ring.available` and
 `cyd.available` tell you which peripherals are actually present.
@@ -188,8 +192,8 @@ Tracked per flipper and per servo:
 |---|---|
 | `flipper.<id>` with non-zero speed | This connection now owns that flipper, taking it over from any earlier owner |
 | `servo.hold` | This connection now owns the hold on that servo, and also that servo's flipper if another connection owned it, because the hold has replaced its pulses |
-| `flipper.<id>` with speed 0, `flipper.<id>.stop`, `flipper.stop_all` | Clears ownership of the flipper and any hold on that servo, whichever connection sends it |
-| `servo.hold.stop` | Clears ownership of that hold, or of every hold when `id` is omitted, whichever connection sends it |
+| `flipper.<id>` with speed 0, `flipper.<id>.stop`, `flipper.stop_all`, `robot.stop_all` | Clears ownership of the flipper and any hold on that servo, whichever connection sends it |
+| `servo.hold.stop`, `robot.stop_all` | Clears ownership of that hold, or of every hold when `id` is omitted (`robot.stop_all` releases every hold), whichever connection sends it |
 
 A later speed command on a held servo ends the hold, so the hold's owner stops
 answering for it.
@@ -241,7 +245,7 @@ when a later release improves it.
 | `ring.mode` | `{"mode", "params"?}` | `{"mode", "params"}` |
 | `ring.off` |, | `{"mode": "off"}` |
 | `ring.modes` |, | `{"modes": [...]}` |
-| `ring.status` |, | Availability, socket, pixel count, brightness |
+| `ring.status` |, | Availability, socket, pixel count, brightness, `current_mode`, `current_params` |
 
 Modes: `off`, `solid`, `pulse`, `spin`, `sweep`.
 
@@ -255,6 +259,11 @@ Giving only some of `r`, `g`, `b` uses the default colour, but whichever are
 given must still be valid. See [param validation](#param-validation).
 
 Returns `PERIPHERAL_UNAVAILABLE` when the root helper is not running.
+
+`ring.status` reports the running mode as `current_mode` and its params, as
+they were given to `ring.mode`, as `current_params` (`{"r": 255, "g": 200,
+"b": 0}`), so a console that connects later can show the colour too.
+`current_params` is `{}` when the ring is off.
 
 ### Arcade button LED
 
@@ -401,6 +410,36 @@ settings uses this so it doesn't unmute the speaker. While muted the output
 stays silent and the new volume applies on unmute. The result and the
 `audio.volume` event are as before; `muted` says which way it went.
 
+### Stop all
+
+| Verb | Args | Result |
+|---|---|---|
+| `robot.stop_all` |, | `{"stopped": [...]}` |
+
+Stops everything that moves, lights, plays, records or answers, each part
+through its usual stop path, so each publishes its usual event:
+
+| Name in `stopped` | What stops | Same as | Event |
+|---|---|---|---|
+| `flippers` | Every flipper, ramps included | `flipper.stop_all` | `flipper.<id>.state` |
+| `holds` | Every servo hold | `servo.hold.stop` without `id` | none (holds publish no event) |
+| `chat` | A running answer | `chat.stop` | `chat.done` with `outcome: "stopped"`, reason `stopped_by_user` |
+| `playback` | Sound playing (`audio.play_url`, `/audio/out`) | `audio.stop_play` | `audio.play.done` or `audio.stream.done` |
+| `capture` | A microphone recording | `audio.capture.stop` | `audio.capture.stopped` |
+| `ring` | The light ring | `ring.mode` with mode `off` | `ring.mode` `{"mode": "off", "params": {}}` |
+| `button_led` | The button light | `button_led` with mode `off` | `button_led.state` |
+
+`stopped` lists only the parts that were running, in the order above
+(`["flippers", "ring", "chat"]` is never sent; `["flippers", "chat", "ring"]`
+is). With nothing running it is `[]`. Motion ownership is cleared as for the
+stop verbs ([Disconnecting stops motion](#disconnecting-stops-motion)).
+
+It never fails: a part that can't be stopped (the ring helper gone, say) is
+logged on the robot, left out of `stopped`, and the other parts still stop.
+Volume, mute, mic mute, the face and the screen are not touched. The answer is
+cut as `chat.stop` cuts it, so `chat.done` may arrive just after the result.
+On a robot whose chat didn't start, there is no answer to stop.
+
 ### System
 
 | Verb | Args | Result |
@@ -442,6 +481,243 @@ On the fake backend power is simulated and never reaches logind:
 `{"scheduled": true, ...}` reply, with the same flipper, ring, screen and event
 side effects. Nothing happens to the machine.
 
+A `{"pending": true}` power event also stops a running chat answer, which ends
+with reason `restart` (see [chat](#chat)).
+
+### Chat
+
+The robot answers questions with its own model (Ollama on the robot). Chats are
+saved on the robot (`<state folder>/chats.db`), so every console sees the same
+chats and the same answer as it streams in, and nothing is lost on a reload.
+
+**One answer at a time, for the whole robot.** While an answer runs, a second
+`chat.send` gets `PERIPHERAL_BUSY` with the message `The robot is answering`, and
+nothing is published for it. Any console may stop the running answer.
+
+| Verb | Args | Result |
+|---|---|---|
+| `chat.send` | `{"text", "conversation_id"?}` | `{"turn_id", "conversation_id", "new_chat"}`, at once |
+| `chat.stop` | `{"turn_id"?}` | `{"stopped": bool}` |
+| `chat.status` |, | See below |
+| `chat.list` |, | `{"chats": [...], "active_id"}` |
+| `chat.get` | `{"id", "before"?, "limit"?: 1..200}` | `{"id", "title", "messages", "more", "streaming"}` |
+| `chat.delete` | `{"id"}` | `{"id"}` |
+| `chat.delete_all` | `{"confirm": true}` | `{"deleted": <number of chats>}` |
+| `llm.status` |, | `{"model", "ready", "loaded", "error"?}` |
+
+**`chat.send`.** `text` is 1 to 2,000 characters and not only whitespace;
+otherwise `INVALID_ARGS`. It is saved as sent. The ack comes at once; the answer
+follows as events.
+
+- **Without `conversation_id` it always starts a new chat** (the console's "+").
+  `new_chat` is then `true` and `conversation_id` is the new chat's id.
+- With `conversation_id`, the question goes to that chat however old it is. An
+  unknown id is `INVALID_ARGS`.
+- The chat's title is the first question, cut to 40 characters plus `…`. The
+  model never writes titles.
+- Refused with `PERIPHERAL_UNAVAILABLE` when the state folder's disk has less
+  than 200 MB free (`storage full`), or when chat couldn't start (the reason is
+  in `chat.status`). Ollama being down or the model missing does **not** refuse
+  the question: it is accepted and its answer ends `failed` with reason
+  `llm_unavailable` or `model_missing`.
+
+**`chat.stop`.** Without `turn_id`, stops whatever is running. With one, stops
+it only if it is the running turn. `stopped` is `false` when nothing was
+stopped. Stopping cuts the connection to Ollama at once, also while the model is
+still loading or reading the prompt, and the answer ends `stopped` with reason
+`stopped_by_user`.
+
+**`chat.status`:**
+
+```json
+{"available": true, "state": "thinking",
+ "turn_id": "5f0c…", "conversation_id": "a81e…", "active_id": "a81e…",
+ "storage_ok": true, "free_mb": 20480,
+ "llm": {"model": "qwen3:1.7b", "ready": true},
+ "startup_count": 7}
+```
+
+| Field | Meaning |
+|---|---|
+| `available` | `false` when chat couldn't start, such as with no writable state folder. `reason` then says why, and every other chat verb but `chat.status` and `llm.status` is `PERIPHERAL_UNAVAILABLE` |
+| `reason` | Only when `available` is `false` |
+| `state` | The robot's state, as in `robot.state`: `idle` or `thinking` |
+| `turn_id`, `conversation_id` | The running turn and its chat, or `null` |
+| `active_id` | The robot's current chat, or `null`. See below |
+| `storage_ok` | `false` below 200 MB free; `chat.send` is then refused |
+| `free_mb` | Whole MB free on the state folder's disk, or `null` |
+| `llm` | `model`; `ready` once the model has answered a warm-up or a question; `error` after the last attempt failed, as a reason code (`llm_unavailable`, `model_missing`, `error`) |
+| `startup_count` | As in `status` |
+
+**The current chat** (`active_id`) is the chat the robot's own button will add
+to (from step 6). It moves only when a turn is added to a chat. Opening a chat in
+a console never moves it. It is cleared (`chat.active` with `null`) when the
+current chat is deleted, by `chat.delete_all`, and when the participant code
+changes (`research.set`). It is not kept across a restart: after every start it
+is `null`.
+
+**`chat.list`.** Newest first, by the id of each chat's last message (not by
+wall-clock time, since the robot has no battery-backed clock), at most the 200
+newest:
+
+```json
+{"chats": [{"id": "a81e…", "title": "What is photosynthesis?",
+            "created_at": 1763460000.5, "last_at": 1763460042.1, "messages": 4}],
+ "active_id": "a81e…"}
+```
+
+`created_at` and `last_at` are Unix seconds from the robot's clock, which can be
+wrong when it has been offline. `messages` counts questions and answers.
+
+**`chat.get`.** One page of a chat's messages, oldest first. `limit` defaults to
+50 (at most 200). `before` is a message `id`: only older messages are returned,
+for scrolling up. `more` is `true` when older messages exist. An unknown `id` is
+`INVALID_ARGS`.
+
+```json
+{"id": "a81e…", "title": "What is photosynthesis?",
+ "messages": [
+   {"id": 41, "turn_id": "5f0c…", "role": "user", "text": "What is photosynthesis?",
+    "status": "done", "source": "console", "created_at": 1763460000.5,
+    "truncated": false, "reason": null},
+   {"id": 42, "turn_id": "5f0c…", "role": "assistant", "text": "Photosynthesis is how plants turn light into food. ",
+    "status": "streaming", "source": "console", "created_at": 1763460003.9,
+    "truncated": false, "reason": null}],
+ "more": false,
+ "streaming": {"turn_id": "5f0c…", "next_index": 1}}
+```
+
+| Field | Values |
+|---|---|
+| `role` | `user` or `assistant` |
+| `status` | `done`, `streaming` (the answer being written now), `stopped`, `failed` |
+| `source` | `console` (`voice` and `routine` come later) |
+| `truncated` | `true` when the 200-token cap ended the answer |
+| `reason` | For `stopped` and `failed`, as in `chat.done`; otherwise `null` |
+
+`streaming` is set while this chat's answer is being written, else `null`. The
+streaming answer's `text` is everything sent so far as `chat.delta`, and
+`next_index` is the `index` of the next delta. A console catching up shows that
+text and then applies the deltas from `next_index` on, ignoring lower ones.
+
+An answer that failed or was stopped before its first word is saved too, with
+`text: ""`, so a console opened later can show what happened to the question.
+
+**`chat.delete`** removes the chat and all its messages; **`chat.delete_all`**
+removes every chat, and requires `confirm: true` with no default, like the power
+verbs. If the answer being written belongs to what is deleted, it is stopped
+first (reason `deleted`). Deleted text is overwritten on disk
+(`secure_delete`), and `chat.delete_all` also compacts the database file. This is
+the privacy button.
+
+**`llm.status`.** Read-only. `loaded` is whether Ollama has the model in memory
+right now (`/api/ps`); `ready` and `error` are as in `chat.status`. When Ollama
+can't be reached, `loaded` is `false` and `error` is `llm_unavailable`.
+
+#### The answer, as events
+
+```text
+chat.turn   → robot.state {thinking} → chat.delta ×n → chat.done → robot.state {idle}
+```
+
+`chat.active` (when the current chat moved) and `chat.updated` (the chat list
+changed) come between, as described in [chat events](#chat-events).
+
+- **`chat.delta`** carries one piece of the answer and its `index`, counting from
+  0 per turn. A piece ends at the end of a sentence (`.`, `!` or `?` followed by
+  a space or newline, or a newline) or after 1 s without one, whichever comes
+  first. A missing `index` means a lost event: re-read with `chat.get`.
+- **`chat.done`** always ends a turn, whatever happened, and carries the **whole
+  final answer** in `text`. A console replaces what it streamed with it: it can
+  differ from the joined deltas (the unfinished last sentence of a capped answer
+  is dropped, and surrounding whitespace is trimmed).
+- Only a last line from Ollama with `done: true` means `done`. A stream that ends
+  any other way is `stopped` if a stop was asked for, otherwise `failed`.
+
+| `outcome` | `reason` | When |
+|---|---|---|
+| `done` | none | Ollama finished. `truncated: true` if the 200-token cap ended it |
+| `stopped` | `stopped_by_user` | `chat.stop` or `robot.stop_all` |
+| `stopped` | `deleted` | `chat.delete` or `chat.delete_all` removed its chat |
+| `stopped` | `restart` | The daemon is stopping, or `system.poweroff` / `system.reboot` was accepted |
+| `failed` | `llm_unavailable` | Ollama couldn't be reached within 5 s, or closed the connection before answering |
+| `failed` | `model_missing` | Ollama answered 404: the model isn't installed. It is never downloaded by the robot |
+| `failed` | `storage_full` | The answer couldn't be saved because the disk is full |
+| `failed` | `timeout` | The whole turn took more than 180 s |
+| `failed` | `error` | Anything else, such as Ollama answering an error or cutting the stream |
+
+A stopped answer keeps the text written so far.
+
+**The model.** Every request uses the same options, so Ollama never reloads the
+model between requests: `think: false`, `keep_alive: -1` (never unloaded),
+`num_ctx: 2048`, `num_predict: 200`. `<think>…</think>` is removed from answers
+anyway. When the daemon starts it sends an empty request so the model loads,
+and retries every 30 s until that works; a question sent before then is
+accepted and simply waits for the load. The model reads the system prompt
+(`settings.get`), at most the 4 latest earlier turns of the chat and about 800
+tokens of them, and the question. When either limit is passed, the oldest half
+of that history is dropped at once. Every turn is still saved in full.
+
+### Settings
+
+Kept on the robot (`settings.json` in the state folder), so every console and the
+robot itself use the same.
+
+| Verb | Args | Result |
+|---|---|---|
+| `settings.get` |, | `{"system_prompt", "default_system_prompt", "onboarding"}` |
+| `settings.set` | `{"system_prompt"?, "onboarding"?: bool}` | Same as `settings.get` |
+
+`system_prompt` is at most 2,000 characters. An empty (or only whitespace)
+prompt means "use the default", and `settings.get` then returns `""` with the
+default in `default_system_prompt`. A changed prompt applies from the next
+question. `onboarding` (default `true`) is only stored for now; the welcome
+routine reads it later. Every change publishes `settings.changed`.
+
+### Research mode
+
+Two switches and a participant code for studies. Changed with the custom
+command in the console's Advanced panel.
+
+| Verb | Args | Result |
+|---|---|---|
+| `research.set` | `{"measure"?: bool, "waiting"?: bool, "participant"?: string}` | Same as `research.status` |
+| `research.status` |, | See below |
+
+```json
+{"measure": true, "waiting": false, "participant": "P07",
+ "log_ok": true, "log_file": "/var/lib/rsc-host/logs/startup-0007-01.jsonl",
+ "free_mb": 20480, "startup_count": 7}
+```
+
+| Field | Meaning |
+|---|---|
+| `measure` | Timings are written to the log. Off by default; kept across a restart |
+| `waiting` | Waiting routines run while an answer loads (from step 7; stored only for now). Off by default; kept across a restart |
+| `participant` | The participant code, or `null`. Letters, digits, `-` and `_`, 1 to 16 characters; anything else is `INVALID_ARGS`. `""` clears it. **Cleared at every start** |
+| `log_ok` | `false` when the log can't be written; `log_error` then says why. Chat carries on |
+| `log_error` | Only when `log_ok` is `false` |
+| `log_file` | Full path of the log file being written, or `null` before its first line |
+| `free_mb` | Whole MB free on the state folder's disk, or `null`. The log stops below 200 MB |
+| `startup_count` | As in `status` |
+
+Any change publishes `research.changed`.
+
+- **A `participant` while the robot is answering is refused** with
+  `PERIPHERAL_BUSY` (`The robot is answering`), so a new participant never cuts
+  into someone's answer. This applies to any `research.set` that includes
+  `participant`.
+- **Changing the participant code clears the current chat** (`chat.active` with
+  `null`), including clearing it with `""`, so the next person never continues
+  the last one's chat. Setting the same code again changes nothing.
+- A turn reads `measure` and the participant once, when it starts, and logs to
+  its end even if they change meanwhile.
+
+The log is JSON Lines in `<state folder>/logs/`: one file per start,
+`startup-<startup_count>-<part>.jsonl` (`startup-0007-01.jsonl`), with the next
+part started at 10 MB. Files are never renamed or deleted by the daemon. It
+holds timings and ids only, never chat text. `scripts/timing_report.py` reads it.
+
 ---
 
 ## Event topics
@@ -463,6 +739,14 @@ side effects. Nothing happens to the machine.
 | `audio.mic_mute` | `{"mic_muted", "controls"}` |
 | `system.poweroff` / `system.reboot` | `{"pending": true}`, or `{"scheduled": false, "failed": true, "reason"}` if logind refuses after scheduling |
 | `cyd.state` | `{"mood", "cycle", "bright", "auto_bright", "reports"}`; see below |
+| `chat.turn` | `{"turn_id", "conversation_id", "text", "source", "new_chat", "title"}` |
+| `chat.delta` | `{"turn_id", "index", "text"}` |
+| `chat.done` | `{"turn_id", "conversation_id", "outcome", "reason"?, "text", "truncated"}` |
+| `chat.updated` | `{"conversation_id"?, "deleted"?}` |
+| `chat.active` | `{"conversation_id"}`, a chat id or `null` |
+| `robot.state` | `{"state", "turn_id"?}` |
+| `settings.changed` | Same as the `settings.get` result |
+| `research.changed` | Same as the `research.status` result |
 
 `source: "cyd"`:
 
@@ -510,6 +794,34 @@ publish, whichever surface caused the change.
 
 Ramps emit roughly five `flipper.<id>.state` events regardless of duration, so
 a short ramp is still legible rather than arriving as a single jump.
+
+### Chat events
+
+Times are never extra fields on an event (the event shape forbids them); they
+are in `chat.get`'s `created_at` and in the research log.
+
+| Topic | When | Data |
+|---|---|---|
+| `chat.turn` | A question was accepted and saved. Every console shows the question when this arrives, including the one that sent it | `turn_id`, `conversation_id`, `text`, `source` (`console`), `new_chat`, `title` (the chat's title) |
+| `chat.delta` | A piece of the answer | `turn_id`, `index` (from 0), `text` |
+| `chat.done` | The turn ended, always exactly once per `chat.turn` | `turn_id`, `conversation_id`, `outcome`, `reason` (not for `done`), `text` (the whole final answer), `truncated` |
+| `chat.updated` | The chat list changed | `{"conversation_id"}` when a question was saved (a new chat, or a new `last_at`) and again when its turn ended (`messages` changed); `{"conversation_id", "deleted": true}` after `chat.delete`; `{"deleted": true}` after `chat.delete_all`. Never per delta |
+| `chat.active` | The current chat moved or was cleared | `{"conversation_id": "…"}` or `{"conversation_id": null}` |
+| `robot.state` | The robot's state changed | `{"state": "thinking", "turn_id": "…"}` from the accepted `chat.send` until `chat.done`, then `{"state": "idle"}` |
+
+Per turn the order is `chat.turn`, then `chat.active` if the current chat moved,
+then `chat.updated`, then `robot.state` `thinking`, then the deltas, then
+`chat.done`, `robot.state` `idle` and `chat.updated`.
+
+`robot.state` has only `idle` and `thinking` for now; `listening`,
+`transcribing` and `speaking` come with voice. "The robot is answering" (busy)
+means any state but `idle`. The arcade button doesn't act on the robot state
+yet: presses are only logged while measuring.
+
+A console that misses events (an `seq` that isn't the previous one plus 1, or a
+skipped delta `index`) catches up with `chat.status`, `chat.list` and `chat.get`
+for the open chat. `events.history` isn't the way to catch up on chat: it holds
+the last 256 events of every kind, while `chat.get` returns what is saved.
 
 ---
 

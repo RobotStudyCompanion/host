@@ -17,7 +17,12 @@ Description=RSC host daemon (%i)
 #
 #   * Nothing here may be After=multi-user.target, since this unit is WantedBy
 #     that target.
-After=sound.target
+#
+#   * After=ollama.service is only an order, not a requirement (no Wants or
+#     Requires): the daemon starts without Ollama and its warm-up retries every
+#     30 s. At shutdown it also stops this unit before Ollama, so a running
+#     answer is cut by the daemon rather than by Ollama going away.
+After=sound.target ollama.service
 Wants=rsc-ring.service
 
 [Service]
