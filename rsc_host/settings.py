@@ -1,5 +1,6 @@
-"""Settings kept on the robot (S2, S3-12, S3-13): the system prompt and the
-onboarding switch, in ``settings.json`` in the state folder.
+"""Settings kept on the robot (S2, S3-12, S3-13): the system prompt, the
+onboarding switch and whether typed questions are answered aloud (D6), in
+``settings.json`` in the state folder.
 
 On the robot rather than in a browser, because the robot works without a
 computer: its own button asks questions (step 6) and its welcome routine reads
@@ -49,6 +50,7 @@ class Settings:
             self.system_prompt = ""
         onboarding = saved.get("onboarding")
         self.onboarding = onboarding if isinstance(onboarding, bool) else True
+        self.speak_typed = saved.get("speak_typed") is True
 
     @property
     def effective_prompt(self) -> str:
@@ -60,10 +62,15 @@ class Settings:
             "system_prompt": self.system_prompt,
             "default_system_prompt": DEFAULT_SYSTEM_PROMPT,
             "onboarding": self.onboarding,
+            "speak_typed": self.speak_typed,
         }
 
     async def change(
-        self, *, system_prompt: str | None = None, onboarding: bool | None = None
+        self,
+        *,
+        system_prompt: str | None = None,
+        onboarding: bool | None = None,
+        speak_typed: bool | None = None,
     ) -> dict[str, Any]:
         changed = False
         if system_prompt is not None:
@@ -74,11 +81,17 @@ class Settings:
                 self.system_prompt, changed = prompt, True
         if onboarding is not None and onboarding != self.onboarding:
             self.onboarding, changed = onboarding, True
+        if speak_typed is not None and speak_typed != self.speak_typed:
+            self.speak_typed, changed = speak_typed, True
         if changed:
             try:
                 self._store.write(
                     STATE_KEY,
-                    {"system_prompt": self.system_prompt, "onboarding": self.onboarding},
+                    {
+                        "system_prompt": self.system_prompt,
+                        "onboarding": self.onboarding,
+                        "speak_typed": self.speak_typed,
+                    },
                 )
             except OSError as exc:
                 log.warning("settings not saved: %s", exc)
@@ -91,6 +104,7 @@ class Settings:
 class _SettingsSetArgs(BaseModel):
     system_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     onboarding: bool | None = None
+    speak_typed: bool | None = None
 
 
 class _EmptyArgs(BaseModel):
@@ -105,5 +119,7 @@ def register_settings_verbs(dispatcher: Dispatcher, settings: Settings) -> None:
     @dispatcher.verb("settings.set", args_model=_SettingsSetArgs)
     async def _settings_set(args: _SettingsSetArgs) -> dict:
         return await settings.change(
-            system_prompt=args.system_prompt, onboarding=args.onboarding
+            system_prompt=args.system_prompt,
+            onboarding=args.onboarding,
+            speak_typed=args.speak_typed,
         )

@@ -31,6 +31,7 @@ async def test_defaults(rig) -> None:
         "system_prompt": "",
         "default_system_prompt": DEFAULT_SYSTEM_PROMPT,
         "onboarding": True,
+        "speak_typed": False,
     }
 
 

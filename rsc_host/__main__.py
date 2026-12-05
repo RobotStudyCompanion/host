@@ -24,6 +24,7 @@ from rsc_host.file_endpoints import build_file_download_handler, build_file_uplo
 from rsc_host.peripherals.registry import setup as setup_peripherals
 from rsc_host.server import Server, build_ssl_context
 from rsc_host.state import StateStore, bump_startup_count
+from rsc_host.voice import VoiceIO
 
 log = logging.getLogger(__name__)
 
@@ -150,12 +151,16 @@ async def _run(config: Config, *, shutdown: asyncio.Event | None = None) -> None
             default_dispatcher, default_bus, store,
             chat_settings=config.chat,
             startup_count=_startup_count,
+            voice_settings=config.voice,
+            voice_io=VoiceIO.of(peripherals, config.audio),
         )
     except Exception:
         log.exception("chat could not start; the rest of the daemon runs without it")
     else:
         # robot.stop_all (registered by setup) stops a running answer too.
         peripherals.stop_answer = services.stop_answer
+        # The audio stop verbs stop a voice turn (V9).
+        peripherals.voice_busy = services.robot.voice_busy
 
     server = Server(
         dispatcher=default_dispatcher,

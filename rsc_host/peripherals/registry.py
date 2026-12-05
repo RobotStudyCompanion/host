@@ -111,6 +111,12 @@ class Peripherals:
     # Stops a running answer for robot.stop_all; True if one was running.
     # Chat starts after the peripherals, so __main__ sets this once it has.
     stop_answer: Callable[[], Awaitable[bool]] | None = None
+    # True while a voice turn owns the speaker and microphone (V9): the two
+    # audio stop verbs then stop the turn. __main__ sets it with stop_answer.
+    voice_busy: Callable[[], bool] | None = None
+    # ``audio.mic_mute``'s own path (screen and event included), which a press
+    # that starts listening uses to unmute (V8). Set by setup().
+    set_mic_mute: Callable[[bool], Awaitable[dict]] | None = None
 
     async def stop(self) -> None:
         """Stop peripherals in reverse order of construction, then backends.
@@ -830,6 +836,8 @@ async def setup(
         # Streaming from URL directly to the sink is a later refinement.
         import urllib.request
 
+        audio.check_free()  # again in play(), after the download
+
         def _fetch() -> bytes:
             with urllib.request.urlopen(args.url, timeout=10) as resp:
                 return resp.read()
@@ -841,14 +849,24 @@ async def setup(
         await audio.play(wav_bytes, preempt=args.preempt)
         return {"bytes": len(wav_bytes)}
 
+    async def _stop_voice() -> bool:
+        """V9: during a voice turn, the audio stops act as ``chat.stop``."""
+        if peripherals.voice_busy is None or not peripherals.voice_busy():
+            return False
+        if peripherals.stop_answer is not None:
+            await peripherals.stop_answer()
+        return True
+
     @dispatcher.verb("audio.stop_play", args_model=_EmptyArgs)
     async def _audio_stop_play(_args: _EmptyArgs) -> dict:
-        await audio.stop_play()
+        if not await _stop_voice():
+            await audio.stop_play()
         return {}
 
     @dispatcher.verb("audio.capture.stop", args_model=_EmptyArgs)
     async def _audio_capture_stop(_args: _EmptyArgs) -> dict:
-        await audio.stop_capture()
+        if not await _stop_voice():
+            await audio.stop_capture()
         return {}
 
     @dispatcher.verb("audio.devices", args_model=_EmptyArgs)
@@ -872,6 +890,8 @@ async def setup(
         import wave
 
         import numpy as np
+
+        audio.check_idle()
 
         fmt = audio.capture_format()
         rate = int(fmt["samplerate"])
@@ -898,7 +918,8 @@ async def setup(
                     break  # sentinel: capture ended on its own
                 chunks.append(frame)
         finally:
-            await audio.stop_capture()
+            await audio.stop_capture(queue)
+        audio.check_free()  # a voice turn may have taken the microphone over
 
         pcm = b"".join(chunks)
         if not pcm:
@@ -1015,7 +1036,7 @@ async def setup(
             raise ValueError("nothing to change; pass at least one parameter")
         # Rejects an invalid combination without disturbing the running chain,
         # so a bad tune costs a failed command rather than a capture session.
-        config = audio_be.retune_capture(**changes)
+        config = audio.retune(**changes)
         return config
 
     @dispatcher.verb("audio.capture.stats", args_model=_EmptyArgs)
@@ -1093,15 +1114,18 @@ async def setup(
         )
         return result
 
-    @dispatcher.verb("audio.mic_mute", args_model=_MuteArgs)
-    async def _audio_mic_mute(args: _MuteArgs) -> dict:
-        """Disconnect or reconnect the microphone in hardware."""
-        result = await audio_be.set_mic_mute(args.muted)
+    async def _set_mic_mute(muted: bool) -> dict:
+        result = await audio_be.set_mic_mute(muted)
         await cyd.push_state(mic_muted=result.get("mic_muted"))
         await bus.publish(
             Event(topic="audio.mic_mute", source="host", data=dict(result))
         )
         return result
+
+    @dispatcher.verb("audio.mic_mute", args_model=_MuteArgs)
+    async def _audio_mic_mute(args: _MuteArgs) -> dict:
+        """Disconnect or reconnect the microphone in hardware."""
+        return await _set_mic_mute(args.muted)
 
     # ---- Status ----
 
@@ -1288,6 +1312,7 @@ async def setup(
         motion=motion,
         power=power_ctl,
         cyd_control_task=control_task,
+        set_mic_mute=_set_mic_mute,
     )
 
     # ---- Stop everything ----

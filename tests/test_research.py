@@ -207,10 +207,13 @@ class TestReader:
         assert len(rows) == 1
         row = rows[0]
         empty = sorted(k for k, v in row.items() if v == "—")
-        # Only the speech columns are unmeasured. A done turn has no reason,
-        # which also prints as "—".
-        assert row["outcome"] == "done"
-        assert empty == ["reason", "stt s", "tts s"], row
+        # A typed question that isn't read aloud has no speech columns. A done
+        # turn has no reason, which also prints as "—".
+        assert row["outcome"] == "done" and row["spoken"] == "not_requested"
+        assert empty == sorted([
+            "reason", "talk→text", "text→1st", "1st→sound", "sound→last",
+            "submit→talked", "stt s", "tts s",
+        ]), row
         assert row["participant"] == "P07"
         assert row["outcome"] == "done"
         assert row["turn"] == r["turn_id"][:8]

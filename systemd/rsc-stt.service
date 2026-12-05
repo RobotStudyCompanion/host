@@ -1,0 +1,33 @@
+[Unit]
+# Speech to text: our Wyoming server, with whisper.cpp's whisper-server as its
+# child (services/wyoming_whisper_cpp). Named by its job, not its engine, so
+# switching engines keeps the name. rsc-host needs no change for that.
+#
+# No After=/Requires= on rsc-host: either may start first. rsc-host asks every
+# 30 s, and at every press, whether this is here.
+Description=RSC speech to text (Wyoming)
+After=basic.target
+
+[Service]
+Type=simple
+User=rsc
+WorkingDirectory=/home/rsc/rsc-host
+# The model is this one line. base.en: ggml-base.en.bin.
+# Wyoming has no password, so both ports are on this machine only.
+ExecStart=/home/rsc/rsc-env/bin/python services/wyoming_whisper_cpp/server.py \
+    --whisper-server /opt/rsc-voice/whisper.cpp/build/bin/whisper-server \
+    --model /opt/rsc-voice/models/ggml-tiny.en.bin \
+    --threads 4 \
+    --uri tcp://127.0.0.1:10300 \
+    --whisper-url http://127.0.0.1:10301
+Environment=PYTHONUNBUFFERED=1
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

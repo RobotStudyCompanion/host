@@ -353,6 +353,17 @@ than it was recorded.
 
 Healthy speech: RMS near −30 dBFS, crest 12–18 dB, `clipped_samples` zero.
 
+**While the robot listens, transcribes or speaks** (`robot.state`), the speaker
+and the microphone belong to the voice turn. `audio.selftest`,
+`audio.play_url`, `/audio/out` and `/audio/in` are refused as busy (the verbs
+with `PERIPHERAL_BUSY` and `The robot is answering`, the connections with a
+`1013` close and that message), and `audio.stop_play` and `audio.capture.stop` act as
+`chat.stop`, with their usual `{}` result. While the robot is `thinking` they
+work as always, except `audio.selftest`, which is refused for the whole answer. A sound or recording that was already going when listening, or
+the robot's speech, begins is stopped. While the robot listens it records at
+48 kHz (the earlier rate comes back afterwards), and `audio.capture.tune` is
+refused as busy. See [voice](#voice).
+
 ### Audio, capture chain
 
 | Verb | Args | Result |
@@ -495,12 +506,16 @@ chats and the same answer as it streams in, and nothing is lost on a reload.
 
 **One answer at a time, for the whole robot.** While an answer runs, a second
 `chat.send` gets `PERIPHERAL_BUSY` with the message `The robot is answering`, and
-nothing is published for it. Any console may stop the running answer.
+nothing is published for it. Any console may stop the running answer. An answer
+that is read aloud runs until its last sound: the robot is busy until
+`robot.state` is `idle`.
 
 | Verb | Args | Result |
 |---|---|---|
 | `chat.send` | `{"text", "conversation_id"?, "file_ids"?: [up to 5]}` | `{"turn_id", "conversation_id", "new_chat"}`, at once |
 | `chat.stop` | `{"turn_id"?}` | `{"stopped": bool}` |
+| `chat.listen` | `{"conversation_id"?}` | `{"turn_id", "conversation_id"}`, at once. See [voice](#voice) |
+| `chat.listen.stop` | `{"turn_id"?}` | `{"stopped": bool}` |
 | `chat.status` |, | See below |
 | `chat.list` |, | `{"chats": [...], "active_id"}` |
 | `chat.get` | `{"id", "before"?, "limit"?: 1..200}` | `{"id", "title", "messages", "more", "streaming", "pinned"}` |
@@ -534,7 +549,9 @@ follows as events.
 it only if it is the running turn. `stopped` is `false` when nothing was
 stopped. Stopping cuts the connection to Ollama at once, also while the model is
 still loading or reading the prompt, and the answer ends `stopped` with reason
-`stopped_by_user`.
+`stopped_by_user`. While the robot is listening or transcribing, it cancels the
+turn: no question is saved. While it is speaking, the robot goes silent at once;
+the text written so far is kept.
 
 **`chat.status`:**
 
@@ -543,6 +560,8 @@ still loading or reading the prompt, and the answer ends `stopped` with reason
  "turn_id": "5f0c…", "conversation_id": "a81e…", "active_id": "a81e…",
  "storage_ok": true, "free_mb": 20480,
  "llm": {"model": "qwen3:1.7b", "ready": true},
+ "voice": {"stt": {"ready": true, "name": "whisper.cpp"},
+           "tts": {"ready": false, "error": "tts_unavailable"}},
  "startup_count": 7,
  "pinned": {"file_ids": ["9d1c…"], "read_chars": 1500, "total_chars": 9200}}
 ```
@@ -551,17 +570,18 @@ still loading or reading the prompt, and the answer ends `stopped` with reason
 |---|---|
 | `available` | `false` when chat couldn't start, such as with no writable state folder. `reason` then says why, and every other chat verb but `chat.status` and `llm.status` is `PERIPHERAL_UNAVAILABLE` |
 | `reason` | Only when `available` is `false` |
-| `state` | The robot's state, as in `robot.state`: `idle` or `thinking` |
+| `state` | The robot's state, as in `robot.state`: `idle`, `listening`, `transcribing`, `thinking` or `speaking` |
 | `turn_id`, `conversation_id` | The running turn and its chat, or `null` |
 | `active_id` | The robot's current chat, or `null`. See below |
 | `storage_ok` | `false` below 200 MB free; `chat.send` is then refused |
 | `free_mb` | Whole MB free on the state folder's disk, or `null` |
 | `llm` | `model`; `ready` once the model has answered a warm-up or a question; `error` after the last attempt failed, as a reason code (`llm_unavailable`, `model_missing`, `error`) |
+| `voice` | The two speech services: `stt` (speech to text) and `tts` (text to speech). `ready` once the service has said what it is (Wyoming's `describe`), asked at start and again every 30 s; `name`, what it said; `error`, why it isn't ready |
 | `startup_count` | As in `status` |
 | `pinned` | The current chat's pinned file, as in `chat.get`, or `null` (also with no current chat) |
 
-**The current chat** (`active_id`) is the chat the robot's own button will add
-to (from step 6). It moves only when a turn is added to a chat. Opening a chat in
+**The current chat** (`active_id`) is the chat the robot's own button adds
+to. It moves only when a turn is added to a chat. Opening a chat in
 a console never moves it. It is cleared (`chat.active` with `null`) when the
 current chat is deleted, by `chat.delete_all`, and when the participant code
 changes (`research.set`). It is not kept across a restart: after every start it
@@ -605,7 +625,7 @@ for scrolling up. `more` is `true` when older messages exist. An unknown `id` is
 |---|---|
 | `role` | `user` or `assistant` |
 | `status` | `done`, `streaming` (the answer being written now), `stopped`, `failed` |
-| `source` | `console` (`voice` and `routine` come later) |
+| `source` | `console`, or `voice` for a spoken question and its answer (`routine` comes later) |
 | `truncated` | `true` when the 200-token cap ended the answer |
 | `reason` | For `stopped` and `failed`, as in `chat.done`; otherwise `null` |
 | `files` | The question's files, in the order they were attached; `[]` for answers. See [files in chats](#files-in-chats) |
@@ -678,11 +698,83 @@ Deleting a chat deletes its files; `chat.delete_all` deletes every sent file
 right now (`/api/ps`); `ready` and `error` are as in `chat.status`. When Ollama
 can't be reached, `loaded` is `false` and `error` is `llm_unavailable`.
 
+#### Voice
+
+The robot listens with its own microphone, turns the question into text, and
+answers it aloud, sentence by sentence. A press of its button and a console's
+`chat.listen` do the same thing; the button sends no command.
+
+**`chat.listen`** opens the microphone. One voice turn at a time, and only from
+`idle`:
+
+- The first trigger, the button or a console, fixes the chat. From a console:
+  the chat in `conversation_id`, or a new chat without one. From the button: the
+  current chat, or a new one after an hour without a turn or after a restart.
+- **A second trigger while the robot listens ends the question**, from anywhere:
+  `chat.listen` again (it answers with the running turn's ids), `chat.listen.stop`,
+  or the button.
+- `conversation_id` in the result is `null` for a new chat, whose id is chosen
+  when the question is saved. An unknown id is `INVALID_ARGS`.
+- If the microphone was muted, it is unmuted, with the usual `audio.mic_mute`
+  event, and stays unmuted afterwards.
+- Busy (`transcribing`, `thinking`, `speaking`): `PERIPHERAL_BUSY`,
+  `The robot is answering`. Speech to text not running: `PERIPHERAL_UNAVAILABLE`
+  with the reason. Chat not running, or the disk full: `PERIPHERAL_UNAVAILABLE`,
+  as for `chat.send`.
+
+**The question ends** 1.0 s after the user stops talking, on a second trigger,
+or after 15 s (`RSC_HOST_LISTEN_MAX_S`), whichever comes first. The first 0.3 s
+of the recording is dropped. Under 0.3 s of speech, or no words in it, is
+`nothing`: no turn. Recordings are never written to disk.
+
+A voice is sound at least 9 dB louder than the room (and above -50 dBFS); it
+starts with 0.1 s of such sound in a row. The room's level is the quieter half
+of the 0.2 s after the dropped part, and is lowered if a quieter stretch comes.
+If nobody speaks, the robot listens until the 15 s are over.
+
+**`chat.listen.stop`** ends the question; what was said goes on to speech to
+text. `stopped` is `false` when the robot isn't listening, or `turn_id` is given
+and isn't the turn that listens. To throw the question away, use `chat.stop`.
+
+**The button:**
+
+| The robot is | Short press | Held for 1 s |
+|---|---|---|
+| `idle` | starts listening | the same |
+| `listening` | ends the question | cancels it: no question is saved |
+| `transcribing`, `thinking`, `speaking` | nothing; the button light blinks three times | stops the answer, as `chat.stop` |
+
+A held press acts after 1 s, with the button still down; a short one when it is
+released. Listening starts at the press itself.
+
+The button light is on while the robot listens, and goes back to what it showed
+before. Three quick blinks mean "nothing heard" or "busy". Neither is a
+`button_led.state` event, and a `button_led` command meanwhile shows once the cue
+is over. With speech to text not running, a press does nothing.
+
+**What is spoken.** A spoken question is always answered aloud; a typed one only
+with `speak_typed` on ([settings](#settings)). Nothing is spoken while the
+speaker is muted, which is checked when the first sentence is ready. With text to
+speech not running, the answer is still written
+and saved, and `robot_speech.done` says `failed`. The microphone is never open
+while the robot speaks.
+
 #### The answer, as events
 
 ```text
-chat.turn   → robot.state {thinking} → chat.delta ×n → chat.done → robot.state {idle}
+typed:   chat.turn → robot.state {thinking} → chat.delta ×n → chat.done → robot.state {idle}
+
+spoken:  robot.state {listening} → chat.listening → robot.state {transcribing}
+         → chat.listen.done {heard} → chat.turn → robot.state {thinking} → chat.delta ×n
+         → robot_speech.started → robot.state {speaking} → chat.done
+         → robot_speech.done → robot.state {idle}
 ```
+
+In a spoken answer the robot starts to speak while the model is still writing,
+so the `chat.delta`s go on after `robot_speech.started`. `chat.done` means the
+**writing** ended; it can come long before the last sound. An answer to a typed
+question that is read aloud has the same end. **A console frees its composer on
+`robot.state` `idle`, not on `chat.done`.**
 
 `chat.active` (when the current chat moved) and `chat.updated` (the chat list
 changed) come between, as described in [chat events](#chat-events).
@@ -731,14 +823,15 @@ robot itself use the same.
 
 | Verb | Args | Result |
 |---|---|---|
-| `settings.get` |, | `{"system_prompt", "default_system_prompt", "onboarding"}` |
-| `settings.set` | `{"system_prompt"?, "onboarding"?: bool}` | Same as `settings.get` |
+| `settings.get` |, | `{"system_prompt", "default_system_prompt", "onboarding", "speak_typed"}` |
+| `settings.set` | `{"system_prompt"?, "onboarding"?: bool, "speak_typed"?: bool}` | Same as `settings.get` |
 
 `system_prompt` is at most 2,000 characters. An empty (or only whitespace)
 prompt means "use the default", and `settings.get` then returns `""` with the
 default in `default_system_prompt`. A changed prompt applies from the next
 question. `onboarding` (default `true`) is only stored for now; the welcome
-routine reads it later. Every change publishes `settings.changed`.
+routine reads it later. `speak_typed` (default `false`): answers to typed
+questions are read aloud too. Every change publishes `settings.changed`.
 
 ### Research mode
 
@@ -790,6 +883,15 @@ file alone, at most 1,500), `file` `export` `{bytes, seconds}` after an export,
 and `llm_request` carries `file_characters`, the characters of the pinned files
 in that prompt.
 
+Lines about voice, while measuring: `listen` `start` `{by, conversation_id,
+unmuted}`, `user_speech_start`, `user_speech_end` (the user's last sound) and
+`end` `{how, audio_s, voiced_s}`; `stt` `start` `{audio_s}` and `end`
+`{characters, empty}`; `speak` `sentence` `{index, characters, synth_s,
+waited_s}`, `robot_speech_start` and `robot_speech_end` `{outcome, sentences}`.
+`turn_start` has `source: "voice"`. `turn_end` comes after the last sound and has
+`spoken` (the answer was to be read aloud) and, if not, `not_spoken` (`muted` or
+`not_requested`). `header` has `stt` and `tts`, each `{name, version}`.
+
 **The export.** `/files/download` with `{"export": true}` sends one zip of
 everything on the robot, only while `measure` or `waiting` is on (otherwise
 `not_research`). See [`/files/download`](#filesdownload-a-file-or-the-export).
@@ -820,6 +922,10 @@ everything on the robot, only while `measure` or `waiting` is on (otherwise
 | `chat.done` | `{"turn_id", "conversation_id", "outcome", "reason"?, "text", "truncated"}` |
 | `chat.updated` | `{"conversation_id"?, "deleted"?}` |
 | `chat.active` | `{"conversation_id"}`, a chat id or `null` |
+| `chat.listening` | `{"turn_id", "conversation_id", "by"}` |
+| `chat.listen.done` | `{"turn_id", "outcome", "reason"?}` |
+| `robot_speech.started` | `{"turn_id"}` |
+| `robot_speech.done` | `{"turn_id", "outcome", "reason"?}` |
 | `chat.file.deleted` | `{"id", "conversation_id", "message_id"}` |
 | `robot.state` | `{"state", "turn_id"?}` |
 | `settings.changed` | Same as the `settings.get` result |
@@ -879,22 +985,27 @@ are in `chat.get`'s `created_at` and in the research log.
 
 | Topic | When | Data |
 |---|---|---|
-| `chat.turn` | A question was accepted and saved. Every console shows the question when this arrives, including the one that sent it | `turn_id`, `conversation_id`, `text`, `source` (`console`), `new_chat`, `title` (the chat's title), `files` (as in `chat.get`) |
+| `chat.turn` | A question was accepted and saved. Every console shows the question when this arrives, including the one that sent it | `turn_id`, `conversation_id`, `text`, `source` (`console` or `voice`), `new_chat`, `title` (the chat's title), `files` (as in `chat.get`) |
 | `chat.delta` | A piece of the answer | `turn_id`, `index` (from 0), `text` |
 | `chat.done` | The turn ended, always exactly once per `chat.turn` | `turn_id`, `conversation_id`, `outcome`, `reason` (not for `done`), `text` (the whole final answer), `truncated` |
 | `chat.updated` | The chat list changed | `{"conversation_id"}` when a question was saved (a new chat, or a new `last_at`) and again when its turn ended (`messages` changed); `{"conversation_id", "deleted": true}` after `chat.delete`; `{"deleted": true}` after `chat.delete_all`. Never per delta |
 | `chat.active` | The current chat moved or was cleared | `{"conversation_id": "…"}` or `{"conversation_id": null}` |
 | `chat.file.deleted` | `chat.file.delete` deleted a file | `{"id", "conversation_id", "message_id"}`; both `null` for a file never sent. The console marks it deleted and re-reads `pinned` |
-| `robot.state` | The robot's state changed | `{"state": "thinking", "turn_id": "…"}` from the accepted `chat.send` until `chat.done`, then `{"state": "idle"}` |
+| `chat.listening` | The microphone opened | `turn_id`, `conversation_id` (`null`: a new chat), `by` (`button` or `console`) |
+| `chat.listen.done` | Recording and transcription are over | `turn_id`, `outcome`: `heard` (`chat.turn` follows at once), `nothing`, `cancelled` or `failed`; `reason` for `failed`: `stt_unavailable`, `capture_failed`, or, when the heard question couldn't be saved, `storage_full` or `error` |
+| `robot_speech.started` | The robot's first sound | `turn_id` |
+| `robot_speech.done` | The robot's last sound | `turn_id`, `outcome`: `done`, `stopped` or `failed`; `reason` for `failed`: `tts_unavailable` or `playback_failed` |
+| `robot.state` | The robot's state changed | `state`, and `turn_id` in every state but `idle` |
 
-Per turn the order is `chat.turn`, then `chat.active` if the current chat moved,
+Per typed turn the order is `chat.turn`, then `chat.active` if the current chat moved,
 then `chat.updated`, then `robot.state` `thinking`, then the deltas, then
 `chat.done`, `robot.state` `idle` and `chat.updated`.
 
-`robot.state` has only `idle` and `thinking` for now; `listening`,
-`transcribing` and `speaking` come with voice. "The robot is answering" (busy)
-means any state but `idle`. The arcade button doesn't act on the robot state
-yet: presses are only logged while measuring.
+`robot.state` is `idle`, `listening`, `transcribing`, `thinking` or `speaking`.
+`speaking` runs from the first sound to the last, also while the model is still
+writing. "The robot is answering" (busy) means any state but `idle`. The turn's
+id is made when listening starts, so every event of a spoken turn carries the
+same `turn_id`.
 
 A console that misses events (an `seq` that isn't the previous one plus 1, or a
 skipped delta `index`) catches up with `chat.status`, `chat.list` and `chat.get`

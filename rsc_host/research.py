@@ -35,15 +35,26 @@ Lines written (S3-38), by ``service``/``event``:
 research   header            at start if measuring, and when measuring turns on
 research   research          a switch or the participant code changed
 research   log_error         the log works again after failing
+listen     start             by, conversation_id, unmuted
+listen     user_speech_start (none)
+listen     user_speech_end   (none): the user's last sound
+listen     end               how, audio_s, voiced_s
+stt        start / end       audio_s / characters, empty
 chat       turn_start        source, characters, conversation, new_chat, waiting
 llm        llm_request       messages, characters, estimated_tokens, window_turns
 llm        llm_first_token   (none)
 llm        llm_end           Ollama's timings, done_reason, the host's chunks
-chat       turn_end          outcome, reason, stopped_by, truncated, ...
+speak      sentence          index, characters, synth_s, waited_s
+speak      robot_speech_start (none)
+speak      robot_speech_end  outcome, sentences
+chat       turn_end          outcome, reason, stopped_by, truncated, spoken, ...
 robot      state             every robot.state change
 robot      button            a press, with the state it arrived in
 system     sample            once a second while measuring
 =========  ================  =================================================
+
+A line about a moment that had already passed when it was known (the user's
+last sound) carries that moment's time, so lines are not strictly in order.
 
 ``scripts/timing_report.py`` reads them.
 """
@@ -386,10 +397,15 @@ class TurnLog:
         self.participant = research.participant if research else None
         self.waiting = bool(research and research.waiting)
 
-    def line(self, service: str, event: str, data: dict[str, Any] | None = None) -> None:
+    def line(
+        self, service: str, event: str, data: dict[str, Any] | None = None,
+        *, at: float | None = None,
+    ) -> None:
+        """``at``: the ``perf_counter`` moment the line is about, if not now."""
         if self.enabled and self._research is not None:
             self._research.write(
-                service, event, turn=self.turn_id, data=data, participant=self.participant
+                service, event, turn=self.turn_id, data=data,
+                participant=self.participant, at=at,
             )
 
     def sync(self) -> None:
@@ -456,11 +472,14 @@ class Research:
         turn: str | None = None,
         data: dict[str, Any] | None = None,
         participant: Any = _CURRENT,
+        at: float | None = None,
     ) -> None:
         """Queue one line, whatever the switch says (callers decide)."""
+        now = time.perf_counter()
+        seconds = now if at is None else at
         self.writer.write({
-            "time": time.time(),
-            "seconds": time.perf_counter(),
+            "time": time.time() - (now - seconds),
+            "seconds": seconds,
             "startup_count": self.startup_count,
             "participant": self.participant if participant is _CURRENT else participant,
             "service": service,

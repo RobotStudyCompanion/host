@@ -1,7 +1,7 @@
 """Chat on the robot (step 3), and what it needs around it.
 
 :func:`start_services` builds and starts, in order: settings, research mode,
-the robot's state and chat, and registers their verbs. ``__main__`` calls it
+the robot's state, voice and chat, and registers their verbs. ``__main__`` calls it
 after the peripherals and stops the result *first* on shutdown, before the
 server and the peripherals, so a running answer is cut and ends with reason
 ``restart`` well inside the unit's ``TimeoutStopSec`` (REVIEW-2 X13).
@@ -17,13 +17,14 @@ from dataclasses import dataclass
 
 from rsc_host.chat.llm import LlmClient
 from rsc_host.chat.service import SOURCE_CONSOLE, ChatService, register_chat_verbs
-from rsc_host.config import ChatSettings
+from rsc_host.config import ChatSettings, VoiceSettings
 from rsc_host.dispatch import Dispatcher
 from rsc_host.events import EventBus
 from rsc_host.research import Research, register_research_verbs
 from rsc_host.robot_state import RobotState
 from rsc_host.settings import Settings, register_settings_verbs
 from rsc_host.state import StateStore
+from rsc_host.voice import Voice, VoiceIO
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class ChatServices:
     research: Research
     robot: RobotState
     chat: ChatService
+    voice: Voice
 
     async def stop_answer(self) -> bool:
         """``robot.stop_all``'s part: stop a running answer as ``chat.stop`` does.
@@ -45,6 +47,7 @@ class ChatServices:
         then the log, so the turn's last lines are written."""
         for what, coro in (
             ("chat", self.chat.stop()),
+            ("voice", self.voice.stop()),
             ("robot state", self.robot.stop()),
             ("research log", self.research.stop()),
         ):
@@ -61,10 +64,18 @@ async def start_services(
     *,
     chat_settings: ChatSettings,
     startup_count: int | None,
+    voice_settings: VoiceSettings | None = None,
+    voice_io: VoiceIO | None = None,
 ) -> ChatServices:
     settings = Settings(store, bus)
     research = Research(store, bus, startup_count)
     robot = RobotState(bus, research)
+    voice = Voice(voice_io, voice_settings or VoiceSettings())
+    voice.busy = lambda: robot.busy
+    if voice_io is not None:
+        robot.light = voice_io.button_led
+        voice_io.audio.guard = robot.voice_busy
+        voice_io.audio.answering = lambda: robot.busy
     unavailable = None
     if not store.available or startup_count is None:
         unavailable = f"no writable state folder ({store.reason})"
@@ -77,7 +88,9 @@ async def start_services(
         settings=settings,
         research=research,
         llm=LlmClient(chat_settings.ollama_url, chat_settings.model),
+        voice=voice,
     )
+    robot.actions = chat
     research.header_info = chat.header_info
 
     register_settings_verbs(dispatcher, settings)
@@ -91,4 +104,7 @@ async def start_services(
     await research.start()
     await robot.start()
     await chat.start()
-    return ChatServices(settings=settings, research=research, robot=robot, chat=chat)
+    await voice.start()
+    return ChatServices(
+        settings=settings, research=research, robot=robot, chat=chat, voice=voice
+    )
